@@ -210,8 +210,14 @@ final class Cli {
 				\WP_CLI::line( 'purge_mode:   ' . $s['purge_mode'] );
 				\WP_CLI::line( 'cache_swr:    ' . (int) $s['cache_swr'] . 's' );
 				\WP_CLI::line( 'files:        ' . $stats['files'] . ' (' . size_format( $stats['bytes'] ) . ')' );
-				\WP_CLI::line( 'last_flush:   ' . ( get_option( 'feathercache_last_flush' ) ? date_i18n( 'Y-m-d H:i:s', (int) get_option( 'feathercache_last_flush' ) ) : 'never' ) );
-				\WP_CLI::line( 'last_warm:    ' . ( get_option( 'feathercache_last_warm' ) ? date_i18n( 'Y-m-d H:i:s', (int) get_option( 'feathercache_last_warm' ) ) : 'never' ) );
+				$fmtTime = static function ( int $ts ): string {
+					if ( $ts <= 0 ) {
+						return 'never';
+					}
+					return function_exists( 'wp_date' ) ? (string) wp_date( 'Y-m-d H:i:s', $ts ) : (string) date_i18n( 'Y-m-d H:i:s', $ts );
+				};
+				\WP_CLI::line( 'last_flush:   ' . $fmtTime( (int) get_option( 'feathercache_last_flush', 0 ) ) );
+				\WP_CLI::line( 'last_warm:    ' . $fmtTime( (int) get_option( 'feathercache_last_warm', 0 ) ) );
 				\WP_CLI::line( 'warmer_queue: ' . $w['done'] . '/' . $w['total'] . ' done, ' . $w['skipped'] . ' skipped, ' . $w['failed'] . ' failed' );
 				break;
 		}

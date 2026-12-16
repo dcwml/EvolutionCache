@@ -27,10 +27,14 @@ defined( 'ABSPATH' ) || exit;
 
 final class Warmer {
 
-	const CRON_HOOK         = 'feathercache_warmer_tick';
-	const CRON_NOW          = 'feathercache_warmer_now';
-	const CRON_CONT         = 'feathercache_warmer_continue';
-	const TIME_BUDGET       = 20; // seconds per web-cron slice.
+	const CRON_HOOK                = 'feathercache_warmer_tick';
+	const CRON_NOW                 = 'feathercache_warmer_now';
+	const CRON_CONT                = 'feathercache_warmer_continue';
+	const CRON_HEARTBEAT_OPT       = Options::CRON_HEARTBEAT_OPT;
+	const CRON_HEARTBEAT_THROTTLE  = 300;  // 5 min throttle for DOING_CRON passive probe.
+	const SYSTEM_CRON_OK_WINDOW    = 1800; // 30 min recent heartbeat => healthy system cron badge.
+	const SYSTEM_CRON_STALE_WINDOW = 2700; // >45 min without heartbeat => warning notice.
+	const TIME_BUDGET              = 20;   // seconds per web-cron slice.
 	const TICK_BUDGET       = 6;  // seconds per autonomous tick slice.
 	const CLIENT_BATCH_SIZE = 5;  // max desktop URLs emitted per client-assisted batch.
 	const MAX_CHILD_MAPS    = 100;
@@ -195,12 +199,37 @@ final class Warmer {
 	}
 
 	/**
-	 * Record a WP-Cron / config-guard execution heartbeat inside warmer-queue.json.
+	 * Low-overhead 5-minute DOING_CRON probe persisted in wp_options (autoload=no).
+	 * Survives cache flushes & cache directory wipes with zero file I/O.
+	 *
+	 * @param int|null $now      Optional Unix timestamp override (for tests).
+	 * @param int      $throttle Minimum seconds between option writes (default 300).
+	 * @return bool True when the heartbeat option was updated.
+	 */
+	public static function maybeRecordCronHeartbeat( ?int $now = null, int $throttle = self::CRON_HEARTBEAT_THROTTLE ): bool {
+		if ( ! function_exists( 'get_option' ) || ! function_exists( 'update_option' ) ) {
+			return false;
+		}
+		$now  = ( null === $now ) ? time() : $now;
+		$last = (int) get_option( self::CRON_HEARTBEAT_OPT, 0 );
+		if ( $last > 0 && ( $now - $last ) < max( 0, $throttle ) ) {
+			return false;
+		}
+		update_option( self::CRON_HEARTBEAT_OPT, $now, false );
+		return true;
+	}
+
+	/**
+	 * Record a WP-Cron / config-guard execution heartbeat in both wp_options (autoload=no,
+	 * survives cache wipes) and warmer-queue.json (backward compatibility).
 	 */
 	public static function recordCronHeartbeat(): void {
+		$now = time();
+		if ( function_exists( 'update_option' ) ) {
+			update_option( self::CRON_HEARTBEAT_OPT, $now, false );
+		}
 		self::mutateQueue(
-			function ( array $q ): array {
-				$now                 = time();
+			function ( array $q ) use ( $now ): array {
 				$q['last_cron_at']   = $now;
 				$q['cron_heartbeat'] = $now;
 				return $q;
@@ -210,30 +239,47 @@ final class Warmer {
 
 	/**
 	 * Evaluate WP-Cron health and whether Admin UI should render a non-intrusive notice.
+	 * Reads max(wp_options heartbeat, warmer-queue.json heartbeat) so flushing cache
+	 * never causes false alarms when host system Cron is running.
 	 *
-	 * @return array{disabled:bool,last_cron_at:int,overdue:bool,loopback_blocked:bool,needs_notice:bool}
+	 * @param int|null $now Optional Unix timestamp override (for deterministic tests).
+	 * @return array{disabled:bool,last_cron_at:int,age_seconds:int,age_minutes:int,system_cron_ok:bool,overdue:bool,loopback_blocked:bool,needs_notice:bool}
 	 */
-	public static function cronHealth(): array {
+	public static function cronHealth( ?int $now = null ): array {
 		$q               = self::readQueueRaw();
 		$sett            = Options::all();
 		$disabled        = defined( 'DISABLE_WP_CRON' ) && (bool) constant( 'DISABLE_WP_CRON' );
-		$lastCronAt      = max( (int) ( $q['last_cron_at'] ?? 0 ), (int) ( $q['cron_heartbeat'] ?? 0 ) );
+		$optCronAt       = function_exists( 'get_option' ) ? (int) get_option( self::CRON_HEARTBEAT_OPT, 0 ) : 0;
+		$queueCronAt     = max( (int) ( $q['last_cron_at'] ?? 0 ), (int) ( $q['cron_heartbeat'] ?? 0 ) );
+		$lastCronAt      = max( $optCronAt, $queueCronAt );
 		$loopbackBlocked = self::isLoopbackBlocked( $q );
 		$warmerActive    = ! empty( $sett['warmer_enabled'] ) && ! empty( $sett['page_cache'] );
-		$now             = time();
+		$now             = ( null === $now ) ? time() : $now;
 		$next            = function_exists( 'wp_next_scheduled' ) ? wp_next_scheduled( self::CRON_HOOK ) : false;
-
 		$activatedAt     = (int) get_option( 'feathercache_activated_at', 0 );
 
-		$staleOrMissing = ( 0 === $lastCronAt ) || ( ( $now - $lastCronAt ) > 4500 );
-		$inGrace        = ( ! $disabled && ! $loopbackBlocked && 0 === $lastCronAt && $activatedAt > 0 && ( $now - $activatedAt ) < 4500 );
-		$hookOverdue    = is_int( $next ) && $next > 0 && ( $now - $next ) > 900;
-		$overdue        = $hookOverdue || ( $warmerActive && $staleOrMissing && ! $inGrace );
-		$needsNotice    = $warmerActive && ( ( $disabled && $staleOrMissing ) || $overdue || $loopbackBlocked );
+		$ageSeconds   = $lastCronAt > 0 ? max( 0, $now - $lastCronAt ) : -1;
+		$ageMinutes   = $lastCronAt > 0 ? (int) floor( $ageSeconds / 60 ) : -1;
+		$systemCronOk = $disabled && $lastCronAt > 0 && $ageSeconds <= self::SYSTEM_CRON_OK_WINDOW;
+
+		if ( $disabled ) {
+			$staleOrMissing = ( 0 === $lastCronAt ) || ( $ageSeconds > self::SYSTEM_CRON_STALE_WINDOW );
+			$inGrace        = false;
+		} else {
+			$staleOrMissing = ( 0 === $lastCronAt ) || ( $ageSeconds > 4500 );
+			$inGrace        = ( ! $loopbackBlocked && 0 === $lastCronAt && $activatedAt > 0 && ( $now - $activatedAt ) < 4500 );
+		}
+
+		$hookOverdue = is_int( $next ) && $next > 0 && ( $now - $next ) > 900;
+		$overdue     = $hookOverdue || ( $warmerActive && $staleOrMissing && ! $inGrace );
+		$needsNotice = $warmerActive && ( ( $disabled && $staleOrMissing ) || $overdue || $loopbackBlocked );
 
 		return array(
 			'disabled'         => $disabled,
 			'last_cron_at'     => $lastCronAt,
+			'age_seconds'      => $ageSeconds,
+			'age_minutes'      => $ageMinutes,
+			'system_cron_ok'   => $systemCronOk,
 			'overdue'          => $overdue,
 			'loopback_blocked' => $loopbackBlocked,
 			'needs_notice'     => $needsNotice,

@@ -3,6 +3,16 @@
 All notable changes are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/).
 版本遵循 [Keep a Changelog](https://keepachangelog.com/) 规范。
 
+## [2.4.2] - 2026-12-16
+
+### Improved / 优化与修复
+- **Persistent WP-Cron Heartbeat (`Options.php` + `Warmer.php` + `feathercache.php` + `uninstall.php`)**:
+  - Persisted Cron execution heartbeats in a dedicated non-autoload option `feathercache_cron_heartbeat` (`autoload=no`) instead of relying solely on `wp-content/cache/feathercache/warmer-queue.json`, so flushing caches or wiping the cache directory never erases heartbeat history (and `uninstall.php` removes it cleanly on uninstall).
+  - Added a low-overhead 5-minute throttled `DOING_CRON` probe on plugin boot (`Warmer::maybeRecordCronHeartbeat()`, 300s interval, zero cache-dir file I/O) so host Linux Cron or external `wp-cron.php` triggers prove liveness within 5 minutes.
+  - Updated `Warmer::cronHealth()` to read `max(option, queue)` and expose `age_seconds`, `age_minutes`, and `system_cron_ok`: under `DISABLE_WP_CRON=true`, a heartbeat within 30 minutes suppresses `.ec-cron-notice` and renders the green status badge `系统 Cron 正常（上次心跳 X 分钟前）` in the Admin masthead; warnings only appear when genuinely stale (`> 45` minutes without heartbeat) or never observed.
+- **Local Site Timezone Formatting (`Admin.php` + `Cli.php`)**:
+  - Replaced `date_i18n()` on raw Unix timestamps with `wp_date()` (`Admin::formatLocalTime()`) across Overview 「上次预热」, 「上次清空 / 上次预热」, snapshot restore button, and `wp evolutioncache status`, rendering times in the site's configured local timezone (e.g. `Asia/Shanghai`) instead of UTC.
+
 ## [2.4.1] - 2026-12-09
 
 ### Fixed / 修复

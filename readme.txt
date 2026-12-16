@@ -4,7 +4,7 @@ Tags: performance, cache, pagespeed, brotli, lcp, core-web-vitals
 Requires at least: 5.8
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.4.1
+Stable tag: 2.4.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -32,6 +32,11 @@ EvolutionCache v2.3 面向全生态 WordPress 网站（Elementor / Hello Element
 2. 无需额外配置即可生效；后台左侧菜单 "EvolutionCache" 可查看状态、获取 AI 接管密钥或展开高级设置。
 
 == Changelog ==
+
+= 2.4.2 =
+* 持久化 WP-Cron 心跳防误报：新增独立 `wp_options` 选项 `feathercache_cron_heartbeat`（`autoload=no`），不再仅依赖 `wp-content/cache/feathercache/warmer-queue.json`，执行清空缓存或整目录清理时绝不擦除系统 Cron 心跳；卸载插件时由 `uninstall.php` 一并干净移除
+* 5 分钟级 `DOING_CRON` 无感探测与系统 Cron 健康徽章：插件启动时自动检测 `DOING_CRON`，距上次记录满 300 秒顺手刷新心跳（零额外开销、零缓存目录触碰）；`Warmer::cronHealth()` 优先取 `max(option, queue)`，在 `DISABLE_WP_CRON=true` 且 30 分钟内有心跳时抑制误告警并在顶栏显示绿色徽章「系统 Cron 正常（上次心跳 X 分钟前）」，仅在超过 45 分钟无心跳或从未触发时弹出告警条
+* 修正后台与 WP-CLI 面板本地时区显示：概览页「上次预热」、「上次清空 / 上次预热」、「撤销快照时间」及 `wp evolutioncache status` 全面改用 `wp_date()` 按站点本地时区（如北京时间 `Asia/Shanghai`）展示，避免误以为差 8 小时未执行
 
 = 2.4.1 =
 * 修复 `advanced-cache.php` 在带查询参数请求中因 `v2.4.0` 重构残留的 `Undefined variable $noecSeen` PHP Warning，并在 `tests/serve-test.php` 新增真实 HTTP 全程零 PHP Warning/Notice/Undefined variable 硬断言门禁

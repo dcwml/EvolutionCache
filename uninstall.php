@@ -77,6 +77,7 @@ delete_option( 'feathercache_version' );
 delete_option( 'feathercache_last_flush' );
 delete_option( 'feathercache_last_warm' );
 delete_option( 'feathercache_activated_at' );
+delete_option( 'feathercache_cron_heartbeat' );
 delete_transient( 'feathercache_comment_flush' );
 delete_transient( 'feathercache_install_error' );
 delete_transient( 'feathercache_install_backoff' );

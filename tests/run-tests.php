@@ -164,7 +164,7 @@ file_put_contents(
 /* ================================================================== */
 
 $defs = \FeatherCache\Options::defaults();
-check( 'options: version is 2.4.1', '2.4.1' === FEATHERCACHE_VERSION );
+check( 'options: version is 2.4.2', '2.4.2' === FEATHERCACHE_VERSION );
 check( 'options: default cache_ttl is 86400 (24h)', 86400 === (int) $defs['cache_ttl'] );
 check( 'options: default js_delay_timeout is 12000', 12000 === (int) $defs['js_delay_timeout'] );
 check( 'options: default cache_swr is 86400', 86400 === (int) $defs['cache_swr'] );
@@ -2339,6 +2339,7 @@ check(
 
 // Fresh-activation grace window vs expired grace vs DISABLE_WP_CRON=true.
 @unlink( $m4QueueFile );
+delete_option( \FeatherCache\Warmer::CRON_HEARTBEAT_OPT );
 $GLOBALS['__options']['feathercache_activated_at'] = time();
 $chGrace = \FeatherCache\Warmer::cronHealth();
 $GLOBALS['__options']['feathercache_activated_at'] = time() - 5000;
@@ -5215,6 +5216,136 @@ check(
 	&& false === stripos( $v240SanCss, '<script' )
 	&& false === stripos( $v240SanCss, 'javascript:' )
 	&& false === stripos( $v240SanCss, 'expression(' )
+);
+
+/* ================================================================== */
+/* 27. v2.4.2 Persistent Cron Heartbeat, 5m Probe & Local Timezone    */
+/* ================================================================== */
+
+// 27.1 maybeRecordCronHeartbeat() writes autoload=no option & honors 300s throttle.
+delete_option( \FeatherCache\Warmer::CRON_HEARTBEAT_OPT );
+unset( $GLOBALS['__option_autoload'][ \FeatherCache\Warmer::CRON_HEARTBEAT_OPT ] );
+$v242BaseTs = 1765800000;
+$v242W1     = \FeatherCache\Warmer::maybeRecordCronHeartbeat( $v242BaseTs );
+$v242Auto   = $GLOBALS['__option_autoload'][ \FeatherCache\Warmer::CRON_HEARTBEAT_OPT ] ?? null;
+$v242W2     = \FeatherCache\Warmer::maybeRecordCronHeartbeat( $v242BaseTs + 299 );
+$v242Val2   = (int) get_option( \FeatherCache\Warmer::CRON_HEARTBEAT_OPT, 0 );
+$v242W3     = \FeatherCache\Warmer::maybeRecordCronHeartbeat( $v242BaseTs + 300 );
+$v242Val3   = (int) get_option( \FeatherCache\Warmer::CRON_HEARTBEAT_OPT, 0 );
+check(
+	'v2.4.2/cron-opt: maybeRecordCronHeartbeat() stores autoload=no option and throttles writes within 300s',
+	true === $v242W1
+	&& false === $v242Auto
+	&& false === $v242W2
+	&& $v242BaseTs === $v242Val2
+	&& true === $v242W3
+	&& ( $v242BaseTs + 300 ) === $v242Val3
+);
+
+// 27.2 Flushing cache + deleting warmer-queue.json NEVER erases feathercache_cron_heartbeat.
+$v242Now = time();
+update_option( \FeatherCache\Warmer::CRON_HEARTBEAT_OPT, $v242Now - 600, false ); // 10 min ago
+\FeatherCache\CacheStore::flush( true, false );
+@unlink( \FeatherCache\CacheStore::root() . \FeatherCache\Warmer::QUEUE_FILE );
+$v242AfterFlushOpt = (int) get_option( \FeatherCache\Warmer::CRON_HEARTBEAT_OPT, 0 );
+$v242HealthOk      = \FeatherCache\Warmer::cronHealth( $v242Now );
+check(
+	'v2.4.2/flush-safe: CacheStore::flush(true) & queue wipe preserve feathercache_cron_heartbeat; DISABLE_WP_CRON + 10m heartbeat => system_cron_ok=true, needs_notice=false',
+	( $v242Now - 600 ) === $v242AfterFlushOpt
+	&& true === $v242HealthOk['disabled']
+	&& ( $v242Now - 600 ) === $v242HealthOk['last_cron_at']
+	&& 10 === $v242HealthOk['age_minutes']
+	&& true === $v242HealthOk['system_cron_ok']
+	&& false === $v242HealthOk['overdue']
+	&& false === $v242HealthOk['needs_notice']
+);
+
+// 27.3 Admin::render() shows green badge "系统 Cron 正常（上次心跳 10 分钟前）" & hides .ec-cron-notice.
+$GLOBALS['__options']['feathercache_settings'] = array_merge( \FeatherCache\Options::defaults(), array( 'page_cache' => 1, 'warmer_enabled' => 1 ) );
+$v242SavedCanManage = $GLOBALS['__can_manage'];
+$GLOBALS['__can_manage'] = true;
+ob_start();
+\FeatherCache\Admin::render();
+$v242AdminOkHtml = (string) ob_get_clean();
+check(
+	'v2.4.2/admin-badge: healthy system Cron renders green ec-pill--cron-ok badge and suppresses .ec-cron-notice',
+	false !== strpos( $v242AdminOkHtml, 'ec-pill--cron-ok' )
+	&& false !== strpos( $v242AdminOkHtml, '系统 Cron 正常（上次心跳 10 分钟前）' )
+	&& false === strpos( $v242AdminOkHtml, 'ec-cron-notice' )
+);
+
+// 27.4 Buffer zone (35m: no false alarm) vs stale timeout (46m: warning notice shown) & max(option, queue) precedence.
+$v242Health35m = \FeatherCache\Warmer::cronHealth( $v242Now + 1500 ); // 35 min after heartbeat
+$v242Health46m = \FeatherCache\Warmer::cronHealth( $v242Now + 2160 ); // 46 min after heartbeat
+update_option( \FeatherCache\Warmer::CRON_HEARTBEAT_OPT, $v242Now - 2760, false ); // 46 min ago in live time()
+ob_start();
+\FeatherCache\Admin::render();
+$v242AdminStaleHtml = (string) ob_get_clean();
+// Queue newer than option => max(option, queue) wins.
+file_put_contents(
+	\FeatherCache\CacheStore::root() . \FeatherCache\Warmer::QUEUE_FILE,
+	json_encode( array( 'last_cron_at' => $v242Now - 120, 'cron_heartbeat' => $v242Now - 120 ) )
+);
+$v242HealthMax = \FeatherCache\Warmer::cronHealth( $v242Now );
+@unlink( \FeatherCache\CacheStore::root() . \FeatherCache\Warmer::QUEUE_FILE );
+check(
+	'v2.4.2/thresholds: 35m stays quiet, >45m triggers notice & hides green badge, and max(option, queue) picks newer heartbeat',
+	false === $v242Health35m['system_cron_ok'] && false === $v242Health35m['needs_notice']
+	&& false === $v242Health46m['system_cron_ok'] && true === $v242Health46m['needs_notice'] && true === $v242Health46m['overdue']
+	&& false !== strpos( $v242AdminStaleHtml, 'ec-cron-notice' )
+	&& false === strpos( $v242AdminStaleHtml, 'ec-pill--cron-ok' )
+	&& ( $v242Now - 120 ) === $v242HealthMax['last_cron_at']
+	&& true === $v242HealthMax['system_cron_ok']
+	&& false === $v242HealthMax['needs_notice']
+);
+
+// 27.5 Local timezone display via wp_date() (Asia/Shanghai UTC+8 vs UTC).
+$v242SavedTz                = $GLOBALS['__wp_timezone'];
+$GLOBALS['__wp_timezone']   = 'Asia/Shanghai';
+$v242FixedTs                = 1700000000; // 2023-11-14 22:13:20 UTC == 2023-11-15 06:13:20 Asia/Shanghai
+$GLOBALS['__options']['feathercache_last_warm']  = $v242FixedTs;
+$GLOBALS['__options']['feathercache_last_flush'] = $v242FixedTs;
+update_option( \FeatherCache\Warmer::CRON_HEARTBEAT_OPT, time() - 120, false );
+$v242FmtLocal = \FeatherCache\Admin::formatLocalTime( 'Y-m-d H:i', $v242FixedTs );
+ob_start();
+\FeatherCache\Admin::render();
+$v242AdminTzHtml = (string) ob_get_clean();
+$GLOBALS['__wp_timezone'] = $v242SavedTz;
+$GLOBALS['__can_manage']  = $v242SavedCanManage;
+check(
+	'v2.4.2/timezone: Admin overview renders 上次预热 in site local timezone (wp_date Asia/Shanghai 2023-11-15 06:13, not UTC 22:13)',
+	'2023-11-15 06:13' === $v242FmtLocal
+	&& false !== strpos( $v242AdminTzHtml, '上次预热：2023-11-15 06:13' )
+	&& false !== strpos( $v242AdminTzHtml, '11-15 06:13' )
+	&& false === strpos( $v242AdminTzHtml, '2023-11-14 22:13' )
+);
+
+// 27.6 Plugin::boot() passively records heartbeat under DOING_CRON=true & uninstall.php cleans it.
+$v242ProbeFile = ABSPATH . 'v242-boot-probe.php';
+file_put_contents(
+	$v242ProbeFile,
+	"<?php\n"
+	. "define( 'DOING_CRON', true );\n"
+	. "require " . var_export( __DIR__ . '/wp-stubs.php', true ) . ";\n"
+	. "if ( ! function_exists( 'register_activation_hook' ) ) { function register_activation_hook( \$f, \$c ) {} }\n"
+	. "if ( ! function_exists( 'register_deactivation_hook' ) ) { function register_deactivation_hook( \$f, \$c ) {} }\n"
+	. "if ( ! function_exists( 'plugin_basename' ) ) { function plugin_basename( \$f ) { return 'feathercache/feathercache.php'; } }\n"
+	. "require " . var_export( FEATHERCACHE_DIR . 'feathercache.php', true ) . ";\n"
+	. "echo (int) get_option( 'feathercache_cron_heartbeat', 0 ) . '|' . var_export( \$GLOBALS['__option_autoload']['feathercache_cron_heartbeat'] ?? null, true );\n"
+);
+$v242SubLines = array();
+$v242SubRc    = 0;
+$v242SubOut   = trim( fc_run_subproc( escapeshellarg( PHP_BINARY ) . ' ' . escapeshellarg( $v242ProbeFile ), $v242SubLines, $v242SubRc ) );
+@unlink( $v242ProbeFile );
+$v242Parts  = explode( '|', $v242SubOut );
+$v242Uninst = (string) file_get_contents( FEATHERCACHE_DIR . 'uninstall.php' );
+check(
+	'v2.4.2/boot-probe: Plugin::boot() writes autoload=no feathercache_cron_heartbeat when DOING_CRON=true and uninstall.php deletes it',
+	0 === $v242SubRc
+	&& isset( $v242Parts[0], $v242Parts[1] )
+	&& (int) $v242Parts[0] > 1700000000
+	&& 'false' === $v242Parts[1]
+	&& false !== strpos( $v242Uninst, "delete_option( 'feathercache_cron_heartbeat' )" )
 );
 
 // Clean up all M1 test globals before end-of-suite serve-test.php seed.

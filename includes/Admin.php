@@ -924,6 +924,24 @@ final class Admin {
 	}
 
 	/**
+	 * Format a Unix timestamp in the site's local timezone (Settings -> General).
+	 * Uses wp_date() (WP 5.3+) so Unix timestamps honor site timezone (e.g. Asia/Shanghai)
+	 * rather than rendering UTC as date_i18n() does for raw Unix timestamps.
+	 */
+	public static function formatLocalTime( string $format, int $timestamp ): string {
+		if ( $timestamp <= 0 ) {
+			return '';
+		}
+		if ( function_exists( 'wp_date' ) ) {
+			$formatted = wp_date( $format, $timestamp );
+			if ( is_string( $formatted ) && '' !== $formatted ) {
+				return $formatted;
+			}
+		}
+		return (string) date_i18n( $format, $timestamp );
+	}
+
+	/**
 	 * Render the EvolutionCache v2.0 Control Surface.
 	 */
 	public static function render(): void {
@@ -1103,6 +1121,12 @@ final class Admin {
 										<span class="ec-pill-dot" aria-hidden="true"></span>EvolutionTranslate 已握手
 									</span>
 								<?php endif; ?>
+								<?php if ( ! empty( $cronHealth['system_cron_ok'] ) ) : ?>
+									<?php $cronAgoMin = max( 0, (int) ( $cronHealth['age_minutes'] ?? 0 ) ); ?>
+									<span class="ec-pill ec-pill--cron-ok ec-num">
+										<span class="ec-pill-dot" aria-hidden="true"></span><?php echo esc_html( '系统 Cron 正常（上次心跳 ' . ( $cronAgoMin < 1 ? '<1' : (string) $cronAgoMin ) . ' 分钟前）' ); ?>
+									</span>
+								<?php endif; ?>
 							</div>
 							<p class="ec-brand-sub">面向现代 AI 建站 WordPress 的整页缓存与双 100 前端引擎 · 零外网请求 · 全链路 Fail-Open</p>
 						</div>
@@ -1201,9 +1225,14 @@ final class Admin {
 				<?php
 				$cronSnippet = '* * * * * curl -s "' . Dropin::canonicalHomeUrl( '/wp-cron.php?doing_wp_cron' ) . "\" >/dev/null 2>&1\n"
 					. '# 或通过 REST 触发：curl -s -X POST -H "X-EvolutionCache-Key: YOUR_API_KEY" "' . $restWarm . '"';
-				if ( ! empty( $cronHealth['disabled'] ) ) {
-					$cronTitle = '检测到 DISABLE_WP_CRON 已开启（WP-Cron 未自动运行）';
-					$cronBody  = '当前未检测到近期 WP-Cron 心跳。EvolutionCache 已开启后台自动预热（访客请求结束或打开本面板时将自动推进队列，零前台 TTFB 阻塞）；如需无人值守定时巡检，建议配置系统 Cron。';
+				if ( ! empty( $cronHealth['disabled'] ) && empty( $cronHealth['system_cron_ok'] ) ) {
+					if ( ! empty( $cronHealth['last_cron_at'] ) ) {
+						$cronTitle = '检测到 DISABLE_WP_CRON 已开启（系统 Cron 心跳超时）';
+						$cronBody  = '已超过 45 分钟未检测到系统 Cron 心跳（上次心跳：' . self::formatLocalTime( 'Y-m-d H:i', (int) $cronHealth['last_cron_at'] ) . '）。请检查宿主机 crontab 或外部定时任务是否正常访问 wp-cron.php；期间 EvolutionCache 仍会在后台自动推进队列。';
+					} else {
+						$cronTitle = '检测到 DISABLE_WP_CRON 已开启（尚未检测到系统 Cron 心跳）';
+						$cronBody  = '当前尚未检测到 WP-Cron 心跳。若已配置宿主机 Linux 系统 Cron，5 分钟内会自动实证并转为绿色正常状态；如需无人值守定时巡检，建议配置下方系统 Cron。';
+					}
 				} elseif ( ! empty( $cronHealth['loopback_blocked'] ) ) {
 					$cronTitle = '检测到服务器回环请求受限（已自动切换无阻塞协同预热）';
 					$cronBody  = '站点回环抓取 WP-Cron / Sitemap 受阻（如 WAF 403 或本地单线程服务）。打开本管理页时将自动协同推进预热，亦可使用系统 Cron 或 WP-CLI 定时运行。';
@@ -1309,7 +1338,7 @@ final class Admin {
 						<?php elseif ( $wActive ) : ?>
 							后台预热队列已就绪，正在自动推进…
 						<?php else : ?>
-							上次预热：<?php echo esc_html( $lastWarm ? date_i18n( 'Y-m-d H:i', $lastWarm ) : '尚未执行' ); ?>
+							上次预热：<?php echo esc_html( $lastWarm ? self::formatLocalTime( 'Y-m-d H:i', $lastWarm ) : '尚未执行' ); ?>
 						<?php endif; ?>
 					</div>
 				</article>
@@ -1417,7 +1446,7 @@ final class Admin {
 										<input type="hidden" name="ec_tab" value="overview">
 										<?php wp_nonce_field( 'feathercache_restore_snapshot' ); ?>
 										<button type="submit" class="button ec-btn">
-											撤销上次修改（恢复 <?php echo esc_html( ! empty( $snapshot['saved_at'] ) ? date_i18n( 'H:i', (int) $snapshot['saved_at'] ) : '快照' ); ?> 快照）
+											撤销上次修改（恢复 <?php echo esc_html( ! empty( $snapshot['saved_at'] ) ? self::formatLocalTime( 'H:i', (int) $snapshot['saved_at'] ) : '快照' ); ?> 快照）
 										</button>
 									</form>
 								<?php endif; ?>
@@ -1508,7 +1537,7 @@ final class Admin {
 							<dl class="ec-meta-dl ec-num">
 								<div>
 									<dt>上次清空 / 上次预热</dt>
-									<dd><?php echo esc_html( ( $lastFlsh ? date_i18n( 'm-d H:i', $lastFlsh ) : '未清空' ) . ' · ' . ( $lastWarm ? date_i18n( 'm-d H:i', $lastWarm ) : '未预热' ) ); ?></dd>
+									<dd><?php echo esc_html( ( $lastFlsh ? self::formatLocalTime( 'm-d H:i', $lastFlsh ) : '未清空' ) . ' · ' . ( $lastWarm ? self::formatLocalTime( 'm-d H:i', $lastWarm ) : '未预热' ) ); ?></dd>
 								</div>
 								<div>
 									<dt>版本与最新 Release</dt>

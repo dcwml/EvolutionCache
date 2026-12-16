@@ -6,7 +6,7 @@
 
 *无脑安装即提速 · 3 档一键稳妥兜底 · 全网首个支持 AI 自主排障自愈的 WordPress 双 100 缓存插件*
 
-[![Version](https://img.shields.io/badge/版本-v2.4.1-09090b?style=flat-square)](../../releases)
+[![Version](https://img.shields.io/badge/版本-v2.4.2-09090b?style=flat-square)](../../releases)
 [![WordPress](https://img.shields.io/badge/WordPress-5.8%2B-0f172a?style=flat-square)](https://wordpress.org/)
 [![PHP](https://img.shields.io/badge/PHP-7.4%20%7C%208.2%20%7C%208.4-4f46e5?style=flat-square)](https://www.php.net/)
 [![Security](https://img.shields.io/badge/纵深安全-v2.4%20防直访%20%2B%20防击穿%20%2B%20限流-16a34a?style=flat-square)](SECURITY.md)

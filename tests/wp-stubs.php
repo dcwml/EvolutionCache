@@ -33,7 +33,9 @@ function wp_unslash( $v ) { return is_string( $v ) ? stripslashes( $v ) : $v; }
 function wp_json_encode( $v, $f = 0 ) { return json_encode( $v, $f ); }
 function wp_mkdir_p( $dir ) { return is_dir( $dir ) || mkdir( $dir, 0755, true ); }
 
-$GLOBALS['__options']        = array();
+$GLOBALS['__options']         = array();
+$GLOBALS['__option_autoload'] = array();
+$GLOBALS['__wp_timezone']     = 'UTC';
 $GLOBALS['__site_options']   = array();
 $GLOBALS['__transients']     = array();
 $GLOBALS['__site_transients'] = array();
@@ -54,7 +56,8 @@ function update_option( $k, $v, $a = null ) {
 	if ( ! empty( $GLOBALS['__option_sanitizers'][ $k ] ) && is_callable( $GLOBALS['__option_sanitizers'][ $k ] ) ) {
 		$v = call_user_func( $GLOBALS['__option_sanitizers'][ $k ], $v );
 	}
-	$GLOBALS['__options'][ $k ] = $v;
+	$GLOBALS['__options'][ $k ]         = $v;
+	$GLOBALS['__option_autoload'][ $k ] = $a;
 	return true;
 }
 function delete_option( $k ) { unset( $GLOBALS['__options'][ $k ] ); return true; }
@@ -156,7 +159,16 @@ function size_format( $bytes ) {
 	if ( $bytes >= 1024 ) { return round( $bytes / 1024, 1 ) . ' KB'; }
 	return (int) $bytes . ' B';
 }
-function date_i18n( $fmt, $ts = null ) { return date( $fmt, null === $ts ? time() : (int) $ts ); }
+function date_i18n( $fmt, $ts = null ) { return gmdate( $fmt, null === $ts ? time() : (int) $ts ); }
+function wp_date( $fmt, $ts = null, $tz = null ) {
+	$ts = null === $ts ? time() : (int) $ts;
+	if ( ! ( $tz instanceof \DateTimeZone ) ) {
+		$tzName = ! empty( $GLOBALS['__wp_timezone'] ) ? (string) $GLOBALS['__wp_timezone'] : 'UTC';
+		$tz     = new \DateTimeZone( $tzName );
+	}
+	$dt = new \DateTimeImmutable( '@' . $ts );
+	return $dt->setTimezone( $tz )->format( $fmt );
+}
 function checked( $checked, $current = true, $display = true ) {
 	$res = ( (string) $checked === (string) $current ) ? ' checked="checked"' : '';
 	if ( $display ) { echo $res; }

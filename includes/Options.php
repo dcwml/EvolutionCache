@@ -12,10 +12,11 @@ defined( 'ABSPATH' ) || exit;
 
 final class Options {
 
-	const OPT               = 'feathercache_settings';
-	const SNAPSHOT_OPT      = 'feathercache_settings_snapshot';
-	const SAFE_SNAPSHOT_OPT = 'feathercache_safe_mode_snapshot';
-	const SAFE_MODE_OPT     = 'feathercache_safe_mode';
+	const OPT                = 'feathercache_settings';
+	const SNAPSHOT_OPT       = 'feathercache_settings_snapshot';
+	const SAFE_SNAPSHOT_OPT  = 'feathercache_safe_mode_snapshot';
+	const SAFE_MODE_OPT      = 'feathercache_safe_mode';
+	const CRON_HEARTBEAT_OPT = 'feathercache_cron_heartbeat';
 
 	/**
 	 * Rule/list keys supporting safe append/remove line operations via REST/CLI.
