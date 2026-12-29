@@ -3,6 +3,16 @@
 All notable changes are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/).
 版本遵循 [Keep a Changelog](https://keepachangelog.com/) 规范。
 
+## [2.4.3] - 2026-12-29
+
+### Fixed / 修复
+- **Safe Asset GC (`CacheStore.php` + `Opt/Css.php`)**:
+  - Updated `CacheStore::gc()` to skip `assets/img/` completely (AVIF/WebP image variants are skipped by `gc()` and only cleared on explicit `flush(true)`) and restrict `assets/` GC candidates strictly to managed non-image extensions (`css`, `js`, `json`, `woff`, `woff2`, `tmp`), protecting both sharded and legacy flat image variants.
+  - Reordered `CacheStore::gc()` so non-image asset GC runs **before** expired page deletion in `d/` and `m/`, ensuring active pages are not pruned before orphan reference scanning; switched staleness check to `max(mtime, atime)` with a `<= 0` stat guard and symlink exclusion across `assets/`, `d/`, and `m/`.
+  - Hardened `filterUnreferencedAssets()` with full fail-open guards: skips pruning when `page_cache=0`, within the bounded post-flush grace window `min(max(3600, ttl), 21600)` after `feathercache_last_flush`, when `0` live `.html` pages are scanned, on real file read errors (`false === file_get_contents()` while `is_file()` remains true) or regex failures, and beyond a `4.5s` wall-clock budget so `wp-cron.php` never stalls.
+  - Lowered the regex-scanning threshold from `200` to `20` stale candidates and built the matcher dynamically from candidate extensions so arbitrary path prefixes (including WP Hide `/x/c/abc.css` and JSON-escaped `\/x\/c\/def.css`) are accurately preserved.
+  - Removed the redundant `file_exists()` short-circuit in `Opt\Css::storeCssAsset()` so it delegates directly to `CacheStore::putAsset()`, and tuned `putAsset()`'s non-writing `touch()` refresh threshold to `604800s` (7 days) to keep active assets fresh on cached and dynamic pages without daily CDN `ETag`/`Last-Modified` churn.
+
 ## [2.4.2] - 2026-12-16
 
 ### Improved / 优化与修复

@@ -890,11 +890,9 @@ final class Css {
 		$filename = $hash . '.css';
 
 		// v2.0 contract: CacheStore::putAsset( string $filename, string $content ): ?string
+		// Delegate directly so CacheStore::putAsset() short-circuits disk writes while refreshing
+		// mtime (>7d) on active assets to protect them from 30-day GC even on uncached/dynamic pages.
 		if ( method_exists( CacheStore::class, 'assetPath' ) && method_exists( CacheStore::class, 'assetUrl' ) ) {
-			$path = CacheStore::assetPath( $filename );
-			if ( file_exists( $path ) ) {
-				return CacheStore::assetUrl( $filename );
-			}
 			return CacheStore::putAsset( $filename, $content );
 		}
 

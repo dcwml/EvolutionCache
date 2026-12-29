@@ -4,7 +4,7 @@ Tags: performance, cache, pagespeed, brotli, lcp, core-web-vitals
 Requires at least: 5.8
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.4.2
+Stable tag: 2.4.3
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -32,6 +32,11 @@ EvolutionCache v2.3 面向全生态 WordPress 网站（Elementor / Hello Element
 2. 无需额外配置即可生效；后台左侧菜单 "EvolutionCache" 可查看状态、获取 AI 接管密钥或展开高级设置。
 
 == Changelog ==
+
+= 2.4.3 =
+* 修复 `CacheStore::gc()` 30 天后误删活跃资源：`gc()` 彻底跳过 `assets/img/` 分片目录及非托管扩展名（AVIF/WebP 衍生图仅在显式全清 `flush(true)` 时清理），非图片托管资产（`css`/`js`/`json`/`woff`/`woff2`/`tmp`）改按 `max(mtime, atime)` 判定且在清理过期页面前先行扫描 `d/` 与 `m/` 现役静态页，仅删除确认无引用的真正孤儿文件
+* 全链路 fail-open 保护与性能护栏：关闭整页缓存（`page_cache=0`）、全清后宽限窗口期（`min(max(3600, ttl), 21600)` 秒）、扫描到 `0` 个 `.html` 页、遇到真实读取错误或正则异常、或超出 `4.5s` 耗时预算时自动安全跳过资产清理；候选数 `>20` 时自动按实际扩展名动态构建正则（完整兼容 WP Hide 混淆路径 `/x/c/*.css` 与 JSON 转义路径 `\/x\/c\/*.css`），全程跳过符号链接并防护 `<=0` 时间戳
+* 优化活跃 CSS/JS 资产 `mtime` 刷新防误删：移除 `Opt\Css::storeCssAsset()` 绕过 `CacheStore::putAsset()` 的冗余 `file_exists()` 短路，并将 `putAsset()` 的无写入 `touch()` 刷新阈值定为 7 天（`604800s`），兼顾防 30 天 GC 误删与避免每日刷新触发 CDN `ETag`/`Last-Modified` 抖动
 
 = 2.4.2 =
 * 持久化 WP-Cron 心跳防误报：新增独立 `wp_options` 选项 `feathercache_cron_heartbeat`（`autoload=no`），不再仅依赖 `wp-content/cache/feathercache/warmer-queue.json`，执行清空缓存或整目录清理时绝不擦除系统 Cron 心跳；卸载插件时由 `uninstall.php` 一并干净移除

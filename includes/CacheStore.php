@@ -469,8 +469,11 @@ final class CacheStore {
 	}
 
 	/**
-	 * Hourly GC: remove expired page files (beyond TTL + SWR grace), stale locks,
-	 * and 30-day untouched public assets. NEVER deletes dotfiles (.htaccess, .opc-*).
+	 * Hourly GC: remove 30-day untouched unreferenced non-image assets (before pruning
+	 * expired pages so active pages remain scannable), expired page files (beyond TTL +
+	 * SWR grace), and stale locks. NEVER deletes dotfiles (.htaccess, .opc-*) or
+	 * assets/img/ (AVIF/WebP variants are skipped by gc() and only cleared on explicit
+	 * flush(true)).
 	 */
 	public static function gc(): void {
 		$sett  = Options::all();
@@ -479,6 +482,95 @@ final class CacheStore {
 		$limit = max( $ttl + $swr, $ttl * 2 );
 		$now   = time();
 
+		// 1. Public non-image asset GC (runs BEFORE expired page deletion in d/ and m/
+		// so active pages remain scannable): skip assets/img/ completely (AVIF/WebP
+		// variants are skipped by gc() and only cleared on explicit flush(true)), use
+		// max(mtime, atime), and prune ONLY unreferenced orphan managed assets.
+		// Fail-open when page_cache is disabled or within the post-flush grace window.
+		$assets      = self::root() . 'assets';
+		$lastFlush   = (int) get_option( 'feathercache_last_flush', 0 );
+		$graceWindow = min( max( 3600, $ttl ), 21600 );
+		$inGrace     = ( $lastFlush > 0 && ( $now - $lastFlush ) < $graceWindow );
+
+		if ( ! empty( $sett['page_cache'] ) && ! $inGrace && is_dir( $assets ) ) {
+			$assetMaxAge = max( 2592000, $limit );
+			$assetsRoot  = rtrim( str_replace( '\\', '/', $assets ), '/' ) . '/';
+			$managedExts = array(
+				'css'   => true,
+				'js'    => true,
+				'json'  => true,
+				'woff'  => true,
+				'woff2' => true,
+				'tmp'   => true,
+			);
+			$candidates  = array();
+			try {
+				$dirIt = new \RecursiveDirectoryIterator( $assets, \FilesystemIterator::SKIP_DOTS );
+				$fltIt = new \RecursiveCallbackFilterIterator(
+					$dirIt,
+					static function ( \SplFileInfo $current ) use ( $assetsRoot ): bool {
+						if ( $current->isLink() ) {
+							return false;
+						}
+						$name = $current->getFilename();
+						if ( '' === $name || '.' === $name[0] ) {
+							return false;
+						}
+						if ( $current->isDir() ) {
+							$normPath = rtrim( str_replace( '\\', '/', $current->getPathname() ), '/' );
+							if ( $normPath === $assetsRoot . 'img' ) {
+								return false;
+							}
+						}
+						return true;
+					}
+				);
+				$it = new \RecursiveIteratorIterator( $fltIt );
+				foreach ( $it as $f ) {
+					if ( $f->isLink() || ! $f->isFile() ) {
+						continue;
+					}
+					$base = $f->getFilename();
+					if ( '' === $base || '.' === $base[0] || 'index.php' === $base ) {
+						continue;
+					}
+					// Restrict candidates to managed non-image asset extensions (automatically
+					// protects legacy flat img-*.{avif,webp} and any unmanaged media files).
+					$ext = strtolower( (string) pathinfo( $base, PATHINFO_EXTENSION ) );
+					if ( '' === $ext || ! isset( $managedExts[ $ext ] ) ) {
+						continue;
+					}
+					$path         = $f->getPathname();
+					$mtime        = @filemtime( $path );
+					$atime        = @fileatime( $path );
+					$lastActivity = max( false !== $mtime ? (int) $mtime : 0, false !== $atime ? (int) $atime : 0 );
+					if ( $lastActivity <= 0 ) {
+						continue;
+					}
+					if ( ( $now - $lastActivity ) > $assetMaxAge ) {
+						$fullNorm           = str_replace( '\\', '/', $path );
+						$rel                = 0 === strpos( $fullNorm, $assetsRoot ) ? substr( $fullNorm, strlen( $assetsRoot ) ) : $base;
+						$candidates[ $rel ] = array(
+							'path' => $path,
+							'base' => $base,
+							'ext'  => $ext,
+						);
+					}
+				}
+			} catch ( \Throwable $e ) { // phpcs:ignore
+				// Best effort — fail open.
+				$candidates = array();
+			}
+
+			if ( ! empty( $candidates ) ) {
+				$orphans = self::filterUnreferencedAssets( $candidates );
+				foreach ( $orphans as $entry ) {
+					@unlink( $entry['path'] );
+				}
+			}
+		}
+
+		// 2. Remove expired page files in d/ and m/ beyond TTL + SWR grace.
 		foreach ( array( 'd', 'm' ) as $view ) {
 			$dir = self::root() . $view;
 			if ( ! is_dir( $dir ) ) {
@@ -493,15 +585,20 @@ final class CacheStore {
 					if ( $count > 2000 ) {
 						break;
 					}
-					if ( ! $f->isFile() ) {
+					if ( $f->isLink() || ! $f->isFile() ) {
 						continue;
 					}
 					$base = $f->getFilename();
 					if ( '' === $base || '.' === $base[0] || 'index.php' === $base ) {
 						continue;
 					}
-					if ( ( $now - $f->getMTime() ) > $limit ) {
-						@unlink( $f->getPathname() );
+					$path  = $f->getPathname();
+					$mtime = @filemtime( $path );
+					if ( false === $mtime || (int) $mtime <= 0 ) {
+						continue;
+					}
+					if ( ( $now - (int) $mtime ) > $limit ) {
+						@unlink( $path );
 						$count++;
 					}
 				}
@@ -510,7 +607,7 @@ final class CacheStore {
 			}
 		}
 
-		// Clean stale lock files older than 5 minutes (skip any actively locked file).
+		// 3. Clean stale lock files older than 5 minutes (skip any actively locked file).
 		$locksDir = self::root() . 'locks';
 		if ( is_dir( $locksDir ) ) {
 			foreach ( (array) glob( $locksDir . '/*.lock' ) as $lf ) {
@@ -539,31 +636,149 @@ final class CacheStore {
 				}
 			}
 		}
+	}
 
-		// Public asset copies: GC only if untouched for 30 days, strictly skipping dotfiles & index.php.
-		$assets = self::root() . 'assets';
-		if ( is_dir( $assets ) ) {
-			$assetMaxAge = max( 2592000, $limit );
+	/**
+	 * Filter stale non-image asset candidates down to strictly unreferenced orphans by
+	 * scanning live cached HTML pages in d/ and m/. Fails open (returns empty array) if
+	 * zero HTML pages are scanned, page count exceeds the safe scan cap, the 4.5s
+	 * wall-clock budget is exceeded, a regex/read error occurs, or traversal fails.
+	 *
+	 * @param array<string,array{path:string,base:string,ext?:string}> $candidates Relative path => file info.
+	 * @return array<string,array{path:string,base:string,ext?:string}> Unreferenced orphan entries safe to delete.
+	 */
+	private static function filterUnreferencedAssets( array $candidates ): array {
+		$remaining  = $candidates;
+		$maxPages   = 5000;
+		$scanned    = 0;
+		$readPages  = 0;
+		$deadline   = microtime( true ) + 4.5;
+		$useRegex   = count( $remaining ) > 20;
+		$baseToKeys = array();
+		$extSet     = array();
+
+		foreach ( $remaining as $rel => $info ) {
+			$baseLower                  = strtolower( $info['base'] );
+			$baseToKeys[ $baseLower ][] = $rel;
+			$ext                        = isset( $info['ext'] )
+				? strtolower( (string) $info['ext'] )
+				: strtolower( (string) pathinfo( $info['base'], PATHINFO_EXTENSION ) );
+			if ( '' !== $ext ) {
+				$extSet[ $ext ] = true;
+			}
+		}
+
+		$regex = '';
+		if ( $useRegex ) {
+			if ( empty( $extSet ) ) {
+				return array();
+			}
+			$exts = array_keys( $extSet );
+			// Longest extensions first (e.g. woff2 before woff).
+			usort(
+				$exts,
+				static function ( string $a, string $b ): int {
+					return strlen( $b ) - strlen( $a );
+				}
+			);
+			$quotedExts = array();
+			foreach ( $exts as $e ) {
+				$quotedExts[] = preg_quote( $e, '/' );
+			}
+			// Match candidate asset basenames preceded by any path/delimiter boundary
+			// (supports standard /assets/foo.css, WP Hide /x/c/foo.css, JSON-escaped
+			// \/x\/c\/foo.css, percent-encoded %2Ffoo.css, and JSON unicode \u002ffoo.css).
+			$regex = '/(?:%2f|\\\\u002f|^|[^a-zA-Z0-9._-])([a-zA-Z0-9_-][a-zA-Z0-9._-]{0,255}\.(?:' . implode( '|', $quotedExts ) . '))(?![a-zA-Z0-9._-])/i';
+		}
+
+		foreach ( array( 'd', 'm' ) as $view ) {
+			$dir = self::root() . $view;
+			if ( ! is_dir( $dir ) ) {
+				continue;
+			}
 			try {
-				$it = new \RecursiveIteratorIterator(
-					new \RecursiveDirectoryIterator( $assets, \FilesystemIterator::SKIP_DOTS )
+				$it    = new \RecursiveIteratorIterator(
+					new \RecursiveDirectoryIterator( $dir, \FilesystemIterator::SKIP_DOTS )
 				);
+				$steps = 0;
 				foreach ( $it as $f ) {
-					if ( ! $f->isFile() ) {
+					$steps++;
+					if ( 0 === ( $steps & 63 ) && microtime( true ) >= $deadline ) {
+						// Fail-open: wall-clock budget exceeded during directory walk.
+						return array();
+					}
+					if ( $f->isLink() || ! $f->isFile() ) {
 						continue;
 					}
-					$base = $f->getFilename();
-					if ( '' === $base || '.' === $base[0] || 'index.php' === $base ) {
+					$name = $f->getFilename();
+					if ( strlen( $name ) <= 5 || '.' === $name[0] || '.html' !== substr( $name, -5 ) ) {
 						continue;
 					}
-					if ( ( $now - $f->getMTime() ) > $assetMaxAge ) {
-						@unlink( $f->getPathname() );
+					if ( microtime( true ) >= $deadline ) {
+						// Fail-open: wall-clock budget exceeded; never stall wp-cron.php.
+						return array();
+					}
+					$scanned++;
+					if ( $scanned > $maxPages ) {
+						// Fail-open: cannot prove remaining assets are unreferenced beyond scan cap.
+						return array();
+					}
+					$path = $f->getPathname();
+					$html = @file_get_contents( $path );
+					if ( false === $html ) {
+						clearstatcache( true, $path );
+						if ( is_file( $path ) ) {
+							// Fail-open on real read error (permission / I/O failure).
+							return array();
+						}
+						// Concurrently deleted during scan; skip.
+						continue;
+					}
+					if ( '' === $html ) {
+						continue;
+					}
+					$readPages++;
+
+					if ( $useRegex ) {
+						$matched = @preg_match_all( $regex, $html, $m );
+						if ( false === $matched ) {
+							// Fail-open on regex execution error (e.g. PCRE backtrack/JIT limit).
+							return array();
+						}
+						if ( $matched > 0 ) {
+							foreach ( $m[1] as $refBase ) {
+								$refKey = strtolower( $refBase );
+								if ( isset( $baseToKeys[ $refKey ] ) ) {
+									foreach ( $baseToKeys[ $refKey ] as $rk ) {
+										unset( $remaining[ $rk ] );
+									}
+									unset( $baseToKeys[ $refKey ] );
+								}
+							}
+						}
+					} else {
+						foreach ( $remaining as $rel => $info ) {
+							if ( false !== stripos( $html, $info['base'] ) ) {
+								unset( $remaining[ $rel ] );
+							}
+						}
+					}
+					if ( empty( $remaining ) ) {
+						return array();
 					}
 				}
 			} catch ( \Throwable $e ) { // phpcs:ignore
-				// Best effort.
+				// Fail-open on any traversal error: never delete assets we couldn't verify.
+				return array();
 			}
 		}
+
+		if ( 0 === $readPages ) {
+			// Fail-open: zero live cached HTML pages scanned; cannot prove orphan status.
+			return array();
+		}
+
+		return $remaining;
 	}
 
 	/**
@@ -859,6 +1074,13 @@ final class CacheStore {
 			self::ensureAssetDirGuard( $dir );
 		}
 		if ( is_file( $path ) ) {
+			// Refresh mtime at most once every 7 days on active cache hits/rebuilds without
+			// rewriting content (avoids daily CDN ETag/Last-Modified churn while keeping
+			// 23 days of margin before the 30-day GC cutoff).
+			$mtime = @filemtime( $path );
+			if ( false !== $mtime && ( time() - (int) $mtime ) > 604800 ) {
+				@touch( $path );
+			}
 			return self::assetUrl( $safe );
 		}
 		if ( ! self::atomicWrite( $path, $content ) ) {

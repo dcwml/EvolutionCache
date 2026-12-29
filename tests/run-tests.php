@@ -164,7 +164,7 @@ file_put_contents(
 /* ================================================================== */
 
 $defs = \FeatherCache\Options::defaults();
-check( 'options: version is 2.4.2', '2.4.2' === FEATHERCACHE_VERSION );
+check( 'options: version is 2.4.3', '2.4.3' === FEATHERCACHE_VERSION );
 check( 'options: default cache_ttl is 86400 (24h)', 86400 === (int) $defs['cache_ttl'] );
 check( 'options: default js_delay_timeout is 12000', 12000 === (int) $defs['js_delay_timeout'] );
 check( 'options: default cache_swr is 86400', 86400 === (int) $defs['cache_swr'] );
@@ -5347,6 +5347,332 @@ check(
 	&& 'false' === $v242Parts[1]
 	&& false !== strpos( $v242Uninst, "delete_option( 'feathercache_cron_heartbeat' )" )
 );
+
+/* ================================================================== */
+/* 28. v2.4.3 CacheStore::gc() Asset Safety & Opt\Css mtime Refresh    */
+/* ================================================================== */
+
+$gcSavedSett      = $GLOBALS['__options']['feathercache_settings'] ?? null;
+$gcSavedLastFlush = $GLOBALS['__options']['feathercache_last_flush'] ?? null;
+$gcBaseSett       = array_merge(
+	\FeatherCache\Options::defaults(),
+	array(
+		'page_cache' => 1,
+		'cache_ttl'  => 86400,
+		'cache_swr'  => 86400,
+		'css_minify' => 1,
+		'css_defer'  => 0,
+	)
+);
+$GLOBALS['__options']['feathercache_settings'] = $gcBaseSett;
+
+$gcNow        = time();
+$gc90dAgo     = $gcNow - ( 90 * 86400 );
+$gc40dAgo     = $gcNow - ( 40 * 86400 );
+$gc10dAgo     = $gcNow - ( 10 * 86400 );
+$gc3dAgo      = $gcNow - ( 3 * 86400 );
+$gcPastGrace  = $gcNow - 30000; // > 21600s max post-flush grace window
+$gcInGrace    = $gcNow - 600;   // 10m ago, inside 21600s grace window
+$gcImgHash    = 'deadbeef0123456789ab';
+$gcImgWebp    = 'img-' . $gcImgHash . '-768w.webp';
+$gcImgAvif    = 'img-' . $gcImgHash . '-768w.avif';
+$gcImgFlat    = \FeatherCache\CacheStore::root() . 'assets/img-' . $gcImgHash . '-480w.webp';
+$gcUnmanaged  = \FeatherCache\CacheStore::root() . 'assets/gc-unmanaged-media.png';
+$gcCssAtime   = 'gc-active-atime.css';
+$gcCssRef     = 'gc-referenced-bundle.css';
+$gcCssExpRef  = 'gc-expired-page-ref.css';
+$gcCssOrph    = 'gc-orphan-bundle.css';
+$gcCssTouch7d = 'gc-putasset-touch-7d.css';
+$gcCssNoChurn = 'gc-putasset-nochurn-3d.css';
+
+// Seed image variants (sharded assets/img/{hh}/ + legacy flat + unmanaged ext) and CSS assets.
+\FeatherCache\CacheStore::putAsset( $gcImgWebp, 'RIFF1234WEBPVP8 ' );
+\FeatherCache\CacheStore::putAsset( $gcImgAvif, "\x00\x00\x00\x1cftypavif" . str_repeat( "\x00", 16 ) );
+file_put_contents( $gcImgFlat, 'RIFF1234WEBPVP8 ' );
+file_put_contents( $gcUnmanaged, 'PNG_DATA' );
+\FeatherCache\CacheStore::putAsset( $gcCssAtime, 'body{color:#111}' );
+\FeatherCache\CacheStore::putAsset( $gcCssRef, 'body{color:#222}' );
+\FeatherCache\CacheStore::putAsset( $gcCssExpRef, 'body{color:#252525}' );
+\FeatherCache\CacheStore::putAsset( $gcCssOrph, 'body{color:#333}' );
+\FeatherCache\CacheStore::putAsset( $gcCssTouch7d, 'body{color:#444}' );
+\FeatherCache\CacheStore::putAsset( $gcCssNoChurn, 'body{color:#555}' );
+
+$gcImgWebpPath    = \FeatherCache\CacheStore::assetPath( $gcImgWebp );
+$gcImgAvifPath    = \FeatherCache\CacheStore::assetPath( $gcImgAvif );
+$gcCssAtimePath   = \FeatherCache\CacheStore::assetPath( $gcCssAtime );
+$gcCssRefPath     = \FeatherCache\CacheStore::assetPath( $gcCssRef );
+$gcCssExpRefPath  = \FeatherCache\CacheStore::assetPath( $gcCssExpRef );
+$gcCssOrphPath    = \FeatherCache\CacheStore::assetPath( $gcCssOrph );
+$gcCssTouch7dPath = \FeatherCache\CacheStore::assetPath( $gcCssTouch7d );
+$gcCssNoChurnPath = \FeatherCache\CacheStore::assetPath( $gcCssNoChurn );
+
+@touch( $gcImgWebpPath, $gc90dAgo, $gc90dAgo );
+@touch( $gcImgAvifPath, $gc90dAgo, $gc90dAgo );
+@touch( $gcImgFlat, $gc90dAgo, $gc90dAgo );
+@touch( $gcUnmanaged, $gc90dAgo, $gc90dAgo );
+@touch( $gcCssAtimePath, $gc40dAgo, $gcNow - 60 );
+@touch( $gcCssRefPath, $gc40dAgo, $gc40dAgo );
+@touch( $gcCssExpRefPath, $gc40dAgo, $gc40dAgo );
+@touch( $gcCssOrphPath, $gc40dAgo, $gc40dAgo );
+@touch( $gcCssTouch7dPath, $gc10dAgo, $gc10dAgo );
+@touch( $gcCssNoChurnPath, $gc3dAgo, $gc3dAgo );
+
+// 28a (P0-1): putAsset() refreshes mtime on >7d existing asset without overwriting content,
+// and does NOT touch <=7d existing asset (avoids daily CDN ETag/Last-Modified churn).
+\FeatherCache\CacheStore::putAsset( $gcCssTouch7d, 'MUST_NOT_OVERWRITE' );
+\FeatherCache\CacheStore::putAsset( $gcCssNoChurn, 'MUST_NOT_OVERWRITE' );
+clearstatcache();
+$gcTouch7dMtime   = (int) @filemtime( $gcCssTouch7dPath );
+$gcNoChurn3dMtime = (int) @filemtime( $gcCssNoChurnPath );
+check(
+	'gc/putasset-7d: putAsset() refreshes mtime on >7d asset without overwriting content and skips <=7d touch (no daily CDN churn)',
+	is_file( $gcCssTouch7dPath )
+	&& ( $gcNow - $gcTouch7dMtime ) < 60
+	&& 'body{color:#444}' === file_get_contents( $gcCssTouch7dPath )
+	&& abs( $gcNoChurn3dMtime - $gc3dAgo ) <= 2
+	&& 'body{color:#555}' === file_get_contents( $gcCssNoChurnPath )
+);
+
+// 28b (P0-1): Opt\Css::process() delegates directly to CacheStore::putAsset() so >7d CSS mtime refreshes on hits/rebuilds.
+$gcThemeCssDir  = WP_CONTENT_DIR . '/themes/gc-touch-theme';
+$gcThemeCssFile = $gcThemeCssDir . '/style.css';
+if ( ! is_dir( $gcThemeCssDir ) ) {
+	mkdir( $gcThemeCssDir, 0777, true );
+}
+file_put_contents( $gcThemeCssFile, "/* gc touch test */\n.gc-touch-hero { color: #123456; padding: 12px 24px; }\n" );
+$gcCssHtml = '<!DOCTYPE html><html><head><link rel="stylesheet" href="https://example.test/wp-content/themes/gc-touch-theme/style.css"></head><body><div class="gc-touch-hero">Hi</div></body></html>';
+$gcCssOut1 = \FeatherCache\Opt\Css::process( $gcCssHtml, $gcBaseSett );
+$gcCssOutFile = '';
+if ( preg_match( '#/assets/([a-f0-9]{64}\.css)#', $gcCssOut1, $gcCssM ) ) {
+	$gcCssOutFile = \FeatherCache\CacheStore::assetPath( $gcCssM[1] );
+}
+$gcCssRefreshedMtime = 0;
+if ( '' !== $gcCssOutFile && is_file( $gcCssOutFile ) ) {
+	@touch( $gcCssOutFile, $gc10dAgo, $gc10dAgo );
+	\FeatherCache\Opt\Css::process( $gcCssHtml, $gcBaseSett );
+	clearstatcache( true, $gcCssOutFile );
+	$gcCssRefreshedMtime = (int) @filemtime( $gcCssOutFile );
+}
+check(
+	'gc/css-process-touch: Opt\\Css::process() delegates to CacheStore::putAsset() and refreshes >7d CSS asset mtime',
+	'' !== $gcCssOutFile && is_file( $gcCssOutFile ) && ( $gcNow - $gcCssRefreshedMtime ) < 60
+);
+
+// 28c (P0-2): Fail-open when d/ and m/ are empty (0 .html pages scanned), even past post-flush grace window.
+\FeatherCache\CacheStore::flush( false, false );
+$GLOBALS['__options']['feathercache_last_flush'] = $gcPastGrace;
+$GLOBALS['__options']['feathercache_settings']   = $gcBaseSett;
+\FeatherCache\CacheStore::gc();
+check(
+	'gc/failopen-empty-pages: gc() preserves stale orphan CSS when d/ and m/ contain 0 cached HTML pages',
+	is_file( $gcCssOrphPath ) && is_file( $gcCssRefPath )
+);
+
+// Write a live cached page referencing gcCssRef + an EXPIRED cached page referencing gcCssExpRef.
+\FeatherCache\CacheStore::writePage(
+	'https://example.test/gc-asset-ref-page/',
+	'<!DOCTYPE html><html><head><link rel="stylesheet" href="/wp-content/cache/feathercache/assets/' . $gcCssRef . '"></head><body>OK</body></html>',
+	3600,
+	false
+);
+$gcExpKey = 'https://example.test/gc-expired-ref-page/';
+\FeatherCache\CacheStore::writePage(
+	$gcExpKey,
+	'<!DOCTYPE html><html><head><link rel="stylesheet" href="/wp-content/cache/feathercache/assets/' . $gcCssExpRef . '"></head><body>OLD</body></html>',
+	3600,
+	false
+);
+$gcExpPagePath = \FeatherCache\CacheStore::pagePath( false, $gcExpKey, false );
+@touch( $gcExpPagePath, $gcNow - 200000, $gcNow - 200000 );
+
+// 28d (P0-2): Fail-open when page_cache=0 (even with cached HTML on disk and past grace window).
+$GLOBALS['__options']['feathercache_settings']   = array_merge( $gcBaseSett, array( 'page_cache' => 0 ) );
+$GLOBALS['__options']['feathercache_last_flush'] = $gcPastGrace;
+\FeatherCache\CacheStore::gc();
+check(
+	'gc/failopen-page-cache-off: gc() skips orphan asset pruning when page_cache=0',
+	is_file( $gcCssOrphPath )
+);
+
+// Re-create the expired page (since step 2 of the previous gc() pruned the expired page file).
+\FeatherCache\CacheStore::writePage(
+	$gcExpKey,
+	'<!DOCTYPE html><html><head><link rel="stylesheet" href="/wp-content/cache/feathercache/assets/' . $gcCssExpRef . '"></head><body>OLD</body></html>',
+	3600,
+	false
+);
+@touch( $gcExpPagePath, $gcNow - 200000, $gcNow - 200000 );
+
+// 28e (P0-2): Fail-open within bounded post-flush grace window min(max(3600, ttl), 21600).
+$GLOBALS['__options']['feathercache_settings']   = $gcBaseSett;
+$GLOBALS['__options']['feathercache_last_flush'] = $gcInGrace;
+\FeatherCache\CacheStore::gc();
+check(
+	'gc/failopen-post-flush-grace: gc() skips orphan asset pruning within post-flush grace window',
+	is_file( $gcCssOrphPath )
+);
+
+// Re-create the expired page for the ordering test.
+\FeatherCache\CacheStore::writePage(
+	$gcExpKey,
+	'<!DOCTYPE html><html><head><link rel="stylesheet" href="/wp-content/cache/feathercache/assets/' . $gcCssExpRef . '"></head><body>OLD</body></html>',
+	3600,
+	false
+);
+@touch( $gcExpPagePath, $gcNow - 200000, $gcNow - 200000 );
+
+// 28f (P0-2): Past grace window + page_cache=1 -> asset GC runs BEFORE expired page deletion,
+// preserving assets/img/, unmanaged ext, recent atime, live-referenced CSS, and expired-page-referenced CSS,
+// while pruning true 40d orphan CSS AND expired page file.
+$GLOBALS['__options']['feathercache_last_flush'] = $gcPastGrace;
+\FeatherCache\CacheStore::gc();
+check(
+	'gc/assets-img: gc() skips assets/img/ (sharded WebP/AVIF), legacy flat img-*, and non-managed extensions even when 90 days old',
+	is_file( $gcImgWebpPath ) && is_file( $gcImgAvifPath ) && is_file( $gcImgFlat ) && is_file( $gcUnmanaged )
+);
+check(
+	'gc/assets-active-and-order: past grace window gc() runs asset scan BEFORE expired page deletion, preserves atime/live/exp-page refs, and prunes only true orphan & expired page',
+	is_file( $gcCssAtimePath )
+	&& is_file( $gcCssRefPath )
+	&& is_file( $gcCssExpRefPath )
+	&& ! is_file( $gcCssOrphPath )
+	&& ! is_file( $gcExpPagePath )
+);
+
+// 28g (P1-1): >20 stale candidates triggers dynamic regex mode; preserves WP Hide (/x/c/<file>.css),
+// JSON-escaped (\/x\/c\/<file>.css), percent-encoded (%2F<file>.css), JSON unicode (\u002f<file>.css),
+// and woff2 refs while pruning all unreferenced orphans.
+$gcRxWpHide = 'gc-rx-wphide-keep.css';
+$gcRxJson   = 'gc-rx-json-keep.css';
+$gcRxPct    = 'gc-rx-pct-keep.css';
+$gcRxUni    = 'gc-rx-uni-keep.css';
+$gcRxFont   = 'gc-rx-font-keep.woff2';
+\FeatherCache\CacheStore::putAsset( $gcRxWpHide, 'body{margin:0}' );
+\FeatherCache\CacheStore::putAsset( $gcRxJson, 'body{padding:0}' );
+\FeatherCache\CacheStore::putAsset( $gcRxPct, 'body{border:0}' );
+\FeatherCache\CacheStore::putAsset( $gcRxUni, 'body{outline:0}' );
+\FeatherCache\CacheStore::putAsset( $gcRxFont, 'WOF2DATA' );
+@touch( \FeatherCache\CacheStore::assetPath( $gcRxWpHide ), $gc40dAgo, $gc40dAgo );
+@touch( \FeatherCache\CacheStore::assetPath( $gcRxJson ), $gc40dAgo, $gc40dAgo );
+@touch( \FeatherCache\CacheStore::assetPath( $gcRxPct ), $gc40dAgo, $gc40dAgo );
+@touch( \FeatherCache\CacheStore::assetPath( $gcRxUni ), $gc40dAgo, $gc40dAgo );
+@touch( \FeatherCache\CacheStore::assetPath( $gcRxFont ), $gc40dAgo, $gc40dAgo );
+
+$gcRxOrphans = array();
+for ( $gcIdx = 1; $gcIdx <= 22; $gcIdx++ ) {
+	$fn = sprintf( 'gc-rx-orphan-%02d.css', $gcIdx );
+	\FeatherCache\CacheStore::putAsset( $fn, "/* orphan {$gcIdx} */" );
+	$fp = \FeatherCache\CacheStore::assetPath( $fn );
+	@touch( $fp, $gc40dAgo, $gc40dAgo );
+	$gcRxOrphans[] = $fp;
+}
+
+\FeatherCache\CacheStore::writePage(
+	'https://example.test/gc-rx-wphide-page/',
+	'<!DOCTYPE html><html><head>'
+		. '<link rel="stylesheet" href="/x/c/' . $gcRxWpHide . '?v=243">'
+		. '<style>@font-face{src:url(/x/c/' . $gcRxFont . ');}</style>'
+		. '<meta data-url="https%3A%2F%2Fexample.test%2Fx%2Fc%2F' . $gcRxPct . '">'
+		. '<script type="application/json">{"css":"https:\\/\\/example.test\\/x\\/c\\/' . $gcRxJson . '","uni":"https:\\u002f\\u002fexample.test\\u002fx\\u002fc\\u002f' . $gcRxUni . '"}</script>'
+		. '</head><body>WP Hide Regex Mode</body></html>',
+	3600,
+	false
+);
+
+$GLOBALS['__options']['feathercache_last_flush'] = $gcPastGrace;
+\FeatherCache\CacheStore::gc();
+
+$gcRxAllOrphansGone = true;
+foreach ( $gcRxOrphans as $fp ) {
+	if ( is_file( $fp ) ) {
+		$gcRxAllOrphansGone = false;
+		break;
+	}
+}
+check(
+	'gc/regex-mode-wphide: >20 stale candidates regex scan preserves WP Hide /x/c/*.css, \\/x\\/c\\/*.css, %2F*.css, \\u002f*.css, and .woff2 while pruning all 22 true orphans',
+	is_file( \FeatherCache\CacheStore::assetPath( $gcRxWpHide ) )
+	&& is_file( \FeatherCache\CacheStore::assetPath( $gcRxJson ) )
+	&& is_file( \FeatherCache\CacheStore::assetPath( $gcRxPct ) )
+	&& is_file( \FeatherCache\CacheStore::assetPath( $gcRxUni ) )
+	&& is_file( \FeatherCache\CacheStore::assetPath( $gcRxFont ) )
+	&& $gcRxAllOrphansGone
+);
+
+// 28h: <=20 scan mode matches case-insensitively (parity with >20 regex mode).
+$gcCaseKeep = 'gc-case-keep.css';
+$gcCaseOrph = 'gc-case-orphan.css';
+\FeatherCache\CacheStore::putAsset( $gcCaseKeep, 'body{display:block}' );
+\FeatherCache\CacheStore::putAsset( $gcCaseOrph, 'body{display:none}' );
+@touch( \FeatherCache\CacheStore::assetPath( $gcCaseKeep ), $gc40dAgo, $gc40dAgo );
+@touch( \FeatherCache\CacheStore::assetPath( $gcCaseOrph ), $gc40dAgo, $gc40dAgo );
+\FeatherCache\CacheStore::writePage(
+	'https://example.test/gc-case-page/',
+	'<!DOCTYPE html><html><head><link rel="stylesheet" href="/x/c/' . strtoupper( $gcCaseKeep ) . '"></head><body>Case</body></html>',
+	3600,
+	false
+);
+$GLOBALS['__options']['feathercache_last_flush'] = $gcPastGrace;
+\FeatherCache\CacheStore::gc();
+check(
+	'gc/case-insensitive-small: <=20 scan mode preserves uppercase-referenced CSS asset while pruning true orphan',
+	is_file( \FeatherCache\CacheStore::assetPath( $gcCaseKeep ) )
+	&& ! is_file( \FeatherCache\CacheStore::assetPath( $gcCaseOrph ) )
+);
+
+// 28i: PCRE error (preg_match_all() === false) in >20 regex mode fails open and deletes 0 stale candidates.
+$gcPcreOrphans = array();
+for ( $gcIdx = 1; $gcIdx <= 22; $gcIdx++ ) {
+	$fn = sprintf( 'gc-pcre-failopen-%02d.css', $gcIdx );
+	\FeatherCache\CacheStore::putAsset( $fn, "/* pcre {$gcIdx} */" );
+	$fp = \FeatherCache\CacheStore::assetPath( $fn );
+	@touch( $fp, $gc40dAgo, $gc40dAgo );
+	$gcPcreOrphans[] = $fp;
+}
+\FeatherCache\CacheStore::writePage(
+	'https://example.test/gc-pcre-trigger/',
+	'<!DOCTYPE html><html><body> ' . str_repeat( 'a.', 120 ) . 'txt </body></html>',
+	3600,
+	false
+);
+$gcOldBacktrack = ini_get( 'pcre.backtrack_limit' );
+try {
+	if ( function_exists( 'ini_set' ) ) {
+		@ini_set( 'pcre.backtrack_limit', '1' );
+	}
+	$GLOBALS['__options']['feathercache_last_flush'] = $gcPastGrace;
+	\FeatherCache\CacheStore::gc();
+} finally {
+	if ( false !== $gcOldBacktrack && function_exists( 'ini_set' ) ) {
+		@ini_set( 'pcre.backtrack_limit', (string) $gcOldBacktrack );
+	}
+}
+$gcPcreAllKept = true;
+foreach ( $gcPcreOrphans as $fp ) {
+	if ( ! is_file( $fp ) ) {
+		$gcPcreAllKept = false;
+		break;
+	}
+	@unlink( $fp );
+}
+check(
+	'gc/regex-pcre-failopen: preg_match_all() === false under PCRE backtrack limit fails open and preserves all 22 stale candidates',
+	$gcPcreAllKept
+);
+
+// Cleanup Section 28 artifacts & restore options.
+@unlink( $gcImgFlat );
+@unlink( $gcUnmanaged );
+@unlink( $gcThemeCssFile );
+@rmdir( $gcThemeCssDir );
+if ( null !== $gcSavedSett ) {
+	$GLOBALS['__options']['feathercache_settings'] = $gcSavedSett;
+}
+if ( null !== $gcSavedLastFlush ) {
+	$GLOBALS['__options']['feathercache_last_flush'] = $gcSavedLastFlush;
+} else {
+	unset( $GLOBALS['__options']['feathercache_last_flush'] );
+}
 
 // Clean up all M1 test globals before end-of-suite serve-test.php seed.
 $GLOBALS['__home_base']  = 'https://example.test';
