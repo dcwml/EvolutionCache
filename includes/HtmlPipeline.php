@@ -34,6 +34,7 @@ final class HtmlPipeline {
 			'\\FeatherCache\\Html\\HeadInjector' => __DIR__ . '/Html/HeadInjector.php',
 			'\\FeatherCache\\Opt\\CssMinifier'   => __DIR__ . '/Opt/CssMinifier.php',
 			'\\FeatherCache\\Opt\\CssSplitter'   => __DIR__ . '/Opt/CssSplitter.php',
+			'\\FeatherCache\\Opt\\JsMinifier'    => __DIR__ . '/Opt/JsMinifier.php',
 			'\\FeatherCache\\Opt\\Js'            => __DIR__ . '/Opt/Js.php',
 			'\\FeatherCache\\Opt\\FontMetrics'   => __DIR__ . '/Opt/FontMetrics.php',
 			'\\FeatherCache\\Opt\\Fonts'         => __DIR__ . '/Opt/Fonts.php',
@@ -135,16 +136,18 @@ final class HtmlPipeline {
 			return;
 		}
 
-		// Recognize real WP script handles (and paired inline blocks) before WP Hide / obfuscators rewrite id/src in OB.
+		// Recognize real WP script handles (and local .js paths before obfuscation) before WP Hide / OB rewrites id/src.
+		$jsModeBoot   = (string) ( $sett['js_mode'] ?? 'delay' );
+		$jsMinifyBoot = ! empty( $sett['js_minify'] );
 		if ( ! $safeMode
-			&& 'delay' === (string) ( $sett['js_mode'] ?? 'delay' )
+			&& ( 'delay' === $jsModeBoot || $jsMinifyBoot )
 			&& function_exists( 'add_filter' )
 			&& class_exists( Opt\Js::class )
 		) {
 			if ( method_exists( Opt\Js::class, 'tagScriptHandle' ) ) {
 				add_filter( 'script_loader_tag', array( Opt\Js::class, 'tagScriptHandle' ), 1, 3 );
 			}
-			if ( method_exists( Opt\Js::class, 'tagInlineScriptAttrs' ) ) {
+			if ( 'delay' === $jsModeBoot && method_exists( Opt\Js::class, 'tagInlineScriptAttrs' ) ) {
 				add_filter( 'wp_inline_script_attributes', array( Opt\Js::class, 'tagInlineScriptAttrs' ), 1, 2 );
 			}
 		}
@@ -229,7 +232,7 @@ final class HtmlPipeline {
 					|| ! empty( $sett['speculation_rules'] )
 					|| ( null !== $ctx && $ctx->hasSpeculationRules );
 				$a11yActive  = ! isset( $sett['a11y_fix'] ) || ! empty( $sett['a11y_fix'] );
-				$jsActive    = 'off' !== (string) ( $sett['js_mode'] ?? 'delay' );
+				$jsActive    = 'off' !== (string) ( $sett['js_mode'] ?? 'delay' ) || ! empty( $sett['js_minify'] );
 				$minifyHtml  = ! empty( $sett['minify_html'] );
 
 				// Strict deterministic v2.0 execution order (each step independently fail-open):
@@ -417,6 +420,7 @@ final class HtmlPipeline {
 			|| ! empty( $sett['speculation_rules'] )
 			|| ( ! isset( $sett['a11y_fix'] ) || ! empty( $sett['a11y_fix'] ) )
 			|| 'off' !== (string) ( $sett['js_mode'] ?? 'delay' )
+			|| ! empty( $sett['js_minify'] )
 			|| ! empty( $sett['minify_html'] );
 	}
 

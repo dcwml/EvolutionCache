@@ -3,6 +3,16 @@
 All notable changes are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/).
 版本遵循 [Keep a Changelog](https://keepachangelog.com/) 规范。
 
+## [2.4.4] - 2026-12-30
+
+### Added / 新增与优化
+- **Safe Lexical Local JS Minification (`Opt\JsMinifier` + `Opt\Js` + `Options` + `HtmlPipeline` + `Admin`)**:
+  - Added `js_minify` (default `1` in `turbo` & `balanced`, `0` in `cache_only` / Safe Mode) backed by a zero-dependency O(N) ASI-safe lexical minifier (`includes/Opt/JsMinifier.php`) that strips `//` & `/* */` comments, indentation, blank lines, and safe operator padding while preserving strings, nested template literals, RegExp literals, `+ +`/`- -`/`/ /` boundaries, and ASI newlines verbatim.
+  - Automatically skips `.min.js`, SRI `integrity`, `data-no-minify`, ES modules with relative `import`/`export`, `document.currentScript.src` scripts, and tiny/already-minified files, storing content-addressed `assets/js-<hash>.js` copies via `CacheStore::putAsset()` (automatically protected by v2.4.3 `CacheStore::gc()` orphan detection & 7-day mtime refresh).
+- **Extensionless & Obfuscated JS Path Resolution (`Opt\Js::tagScriptHandle()` + `CacheStore::urlToPath()`)**:
+  - `Opt\Js::tagScriptHandle()` records verified pre-obfuscation local `.js` paths via request-scoped opaque tokens (including `data-ec-keep="1"` immediate scripts), allowing `Opt\Js::process()` to minify scripts even after WP Hide or theme output buffers rewrite them to extensionless hash URLs like `/x/tc/assets/mpp51p_1798209481` or `/x/tc/assets/19v3wk5_1798520357`.
+  - Extended `CacheStore::urlToPath( string $url, string $defaultExt = '' )` to support exact-file `custom_path_aliases` (fixing trailing-slash joins on file targets + matching `_[0-9]{6,12}` timestamp suffixes) and extensionless `.js` fallback strictly guarded by `verifyContainedFile()` and `ALLOWED_LOCAL_READ_EXTS`.
+
 ## [2.4.3] - 2026-12-29
 
 ### Fixed / 修复

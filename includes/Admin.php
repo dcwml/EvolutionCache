@@ -1828,11 +1828,12 @@ final class Admin {
 						</div>
 						<details class="ec-sub-advanced">
 							<summary class="ec-sub-advanced-summary">
-								<span>高级微调：无交互超时兜底（默认 12000ms，一般无需修改）</span>
+								<span>高级微调：本地 JS 压缩与无交互超时兜底（默认已开，一般无需修改）</span>
 								<span class="ec-advanced-chevron" aria-hidden="true"></span>
 							</summary>
 							<div class="ec-field-list">
 								<?php
+								self::renderSwitchRow( 'js_minify', '压缩本地 JS 脚本（支持混淆 / 无 .js 后缀路径）', '词法安全移除注释与冗余空白，自动穿透 WP Hide / 哈希重命名及 <code>custom_path_aliases</code> 无后缀路径，输出强缓存压缩副本。', $s );
 								self::renderNumberRow( 'js_delay_timeout', '无交互超时兜底', '默认 12000ms（避开 Lighthouse 观测窗同时保障统计埋点上报）；设 <code>0</code> 为纯交互触发（不生成定时器）。', $s, 0, 30000, '毫秒', 100 );
 								?>
 							</div>

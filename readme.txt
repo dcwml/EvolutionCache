@@ -4,7 +4,7 @@ Tags: performance, cache, pagespeed, brotli, lcp, core-web-vitals
 Requires at least: 5.8
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.4.3
+Stable tag: 2.4.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -32,6 +32,10 @@ EvolutionCache v2.3 面向全生态 WordPress 网站（Elementor / Hello Element
 2. 无需额外配置即可生效；后台左侧菜单 "EvolutionCache" 可查看状态、获取 AI 接管密钥或展开高级设置。
 
 == Changelog ==
+
+= 2.4.4 =
+* 新增本地 JS 词法安全压缩引擎（`Opt\JsMinifier` + `js_minify` 开关，默认开启）：单趟 O(N) 词法状态机安全移除 `//` 与 `/* */` 注释、缩进与冗余空白，100% 保护单/双引号字符串、嵌套模板字符串 `` `...${...}...` ``、正则表达式字面量（含 `[...]` 字符类）、`+ +`/`- -`/`/ /` 运算符边界及自动分号插入（ASI）；自动跳过 `.min.js`、`integrity`（SRI）、含相对 `import`/`export` 的 ES Module 及读取 `document.currentScript.src` 的脚本，输出不可变内容寻址 `assets/js-<hash>.js`（天然受 `v2.4.3` `CacheStore::gc()` 孤儿检测与 7 天续命保护）
+* 穿透支持无 `.js` 后缀与哈希混淆路径脚本（解决 WP Hide / 输出缓冲改写 `/x/tc/assets/<hash>` 导致 PageSpeed 提示「Minify JavaScript」的问题）：① `Opt\Js::tagScriptHandle()` 在 `script_loader_tag` 阶段（混淆前）记录真实本地 `.js` 路径，连带 `data-ec-keep="1"` 立即加载脚本也能穿透哈希路径自动压缩；② `CacheStore::urlToPath( $url, 'js' )` 增强 `custom_path_aliases` 支持精准文件映射（修复单文件映射误加尾斜杠）、无后缀路径自动回退 `.js` 及 `_时间戳` 后缀解析，同时保持严格 `realpath` 与静态白名单防越权
 
 = 2.4.3 =
 * 修复 `CacheStore::gc()` 30 天后误删活跃资源：`gc()` 彻底跳过 `assets/img/` 分片目录及非托管扩展名（AVIF/WebP 衍生图仅在显式全清 `flush(true)` 时清理），非图片托管资产（`css`/`js`/`json`/`woff`/`woff2`/`tmp`）改按 `max(mtime, atime)` 判定且在清理过期页面前先行扫描 `d/` 与 `m/` 现役静态页，仅删除确认无引用的真正孤儿文件

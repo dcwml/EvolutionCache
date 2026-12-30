@@ -59,6 +59,8 @@ final class Options {
 		'css_rucss_core',
 		'css_font_display',
 		'no_trans_boot',
+		// JS.
+		'js_minify',
 		// Images / Media.
 		'img_lazy',
 		'img_lcp',
@@ -151,6 +153,7 @@ final class Options {
 			'no_trans_boot'         => 1,
 			// JS.
 			'js_mode'               => 'delay',
+			'js_minify'             => 1,
 			'js_delay_timeout'      => 12000,
 			'js_delay_exclude'      => '',
 			// Images / Media.
@@ -290,6 +293,7 @@ final class Options {
 					'css_font_display'      => 1,
 					'no_trans_boot'         => 1,
 					'js_mode'               => 'delay',
+					'js_minify'             => 1,
 					'js_delay_timeout'      => 12000,
 					'img_lazy'              => 1,
 					'img_lcp'               => 1,
@@ -322,6 +326,7 @@ final class Options {
 					'css_font_display'      => 1,
 					'no_trans_boot'         => 0,
 					'js_mode'               => 'defer',
+					'js_minify'             => 1,
 					'img_lazy'              => 1,
 					'img_lcp'               => 1,
 					'img_resize'            => 0,
@@ -353,6 +358,7 @@ final class Options {
 					'css_font_display'      => 0,
 					'no_trans_boot'         => 0,
 					'js_mode'               => 'off',
+					'js_minify'             => 0,
 					'img_lazy'              => 0,
 					'img_lcp'               => 0,
 					'img_resize'            => 0,

@@ -42,6 +42,9 @@ defined( 'ABSPATH' ) || exit;
 if ( ! class_exists( '\\FeatherCache\\Html\\SafeScanner' ) ) {
 	require_once dirname( __DIR__ ) . '/Html/SafeScanner.php';
 }
+if ( ! class_exists( '\\FeatherCache\\Opt\\JsMinifier' ) && is_file( __DIR__ . '/JsMinifier.php' ) ) {
+	require_once __DIR__ . '/JsMinifier.php';
+}
 
 final class Js {
 
@@ -87,11 +90,23 @@ final class Js {
 
 	const WP_BLOCKED_DEP_REGEX = '/(?:^|[\/_-])(?:jquery|jquery-core|jquery-migrate|elementor-frontend|elementor-pro-frontend|elementor-waypoints|swiper|wc-|woocommerce|wpcf7)(?:[._-]|$)/i';
 
+	/** Maximum local JS file size (bytes) eligible for safe lexical minification (512 KB). */
+	const LOCAL_MINIFY_MAX_BYTES = 524288;
+
+	/** Minimum local JS file size (bytes) to consider minifying (avoids tiny stub churn). */
+	const LOCAL_MINIFY_MIN_BYTES = 512;
+
 	/** @var array<string,string> Request-scoped map from opaque marker token (`k1`) to normalized original WP handle base. */
 	private static $taggedHandles = array();
 
 	/** @var array<string,string> Request-scoped reverse map from normalized handle base to opaque marker token (`k1`). */
 	private static $handleToKey = array();
+
+	/** @var array<string,string> Request-scoped map from opaque marker token (`k1`) to verified local .js path (survives WP Hide / hash rewrites). */
+	private static $taggedLocalPaths = array();
+
+	/** @var array<string,?string> Request-scoped memoization from local .js path to cached minified asset URL (or null if skipped). */
+	private static $minifiedUrlCache = array();
 
 	/** @var int Monotonic counter for request-scoped marker tokens. */
 	private static $taggedHandleSeq = 0;
@@ -111,7 +126,12 @@ final class Js {
 		}
 		$key = 'k' . ( ++self::$taggedHandleSeq );
 		if ( count( self::$taggedHandles ) >= 200 ) {
+			reset( self::$taggedHandles );
+			$evictedKey  = key( self::$taggedHandles );
 			$evictedBase = array_shift( self::$taggedHandles );
+			if ( is_string( $evictedKey ) ) {
+				unset( self::$taggedLocalPaths[ $evictedKey ] );
+			}
 			if ( is_string( $evictedBase ) && '' !== $evictedBase ) {
 				unset( self::$handleToKey[ $evictedBase ] );
 			}
@@ -181,105 +201,129 @@ final class Js {
 		$flags        = array();
 
 		$sett          = Options::all();
-		$delayExcludes = array_map( 'strtolower', Options::parseLines( (string) ( $sett['js_delay_exclude'] ?? '' ) ) );
-		foreach ( $delayExcludes as $needle ) {
-			if ( '' !== $needle && (
-				false !== strpos( $handleLower, $needle )
-				|| ( '' !== $origSrcLower && false !== strpos( $origSrcLower, $needle ) )
-				|| ( '' !== $srcLower && false !== strpos( $srcLower, $needle ) )
-			) ) {
-				$flags['e'] = true;
-				break;
-			}
-		}
-
-		if ( 'wp-hooks' === $handleLower ) {
-			$flags['h'] = true;
-		} elseif ( 'wp-i18n' === $handleLower ) {
-			$flags['i'] = true;
-		}
-
-		if ( empty( $flags['e'] ) && empty( $flags['h'] ) && empty( $flags['i'] )
-			&& ! $hasWpAfter
-			&& 1 !== preg_match( self::BLOCKED_AUTO_DEFER_REGEX, $token )
-			&& 1 === preg_match( self::AUTO_DEFER_HANDLE_REGEX, $token )
-			&& ! self::handleDependsOnBlockedLib( $handle )
-		) {
-			$candidateSrcs = array();
+		$jsMode        = (string) ( $sett['js_mode'] ?? 'delay' );
+		$jsMinifyOn    = ! empty( $sett['js_minify'] );
+		$resolvedLocal = null;
+		if ( class_exists( '\\FeatherCache\\CacheStore' ) ) {
+			$probeSrcs = array();
 			if ( '' !== $origSrc ) {
-				$candidateSrcs[] = $origSrc;
+				$probeSrcs[] = $origSrc;
 			}
 			if ( '' !== $src && $src !== $origSrc ) {
-				$candidateSrcs[] = $src;
+				$probeSrcs[] = $src;
 			}
+			foreach ( $probeSrcs as $cand ) {
+				$resolved = CacheStore::urlToPath( $cand, 'js' );
+				if ( null !== $resolved && is_file( $resolved ) && is_readable( $resolved ) ) {
+					$resolvedLocal = $resolved;
+					break;
+				}
+			}
+		}
 
-			$localPath = null;
-			if ( class_exists( '\\FeatherCache\\CacheStore' ) ) {
-				foreach ( $candidateSrcs as $cand ) {
-					$resolved = CacheStore::urlToPath( $cand );
-					if ( null !== $resolved && is_file( $resolved ) && is_readable( $resolved ) ) {
-						$localPath = $resolved;
-						break;
-					}
+		if ( 'delay' === $jsMode ) {
+			$delayExcludes = array_map( 'strtolower', Options::parseLines( (string) ( $sett['js_delay_exclude'] ?? '' ) ) );
+			foreach ( $delayExcludes as $needle ) {
+				if ( '' !== $needle && (
+					false !== strpos( $handleLower, $needle )
+					|| ( '' !== $origSrcLower && false !== strpos( $origSrcLower, $needle ) )
+					|| ( '' !== $srcLower && false !== strpos( $srcLower, $needle ) )
+				) ) {
+					$flags['e'] = true;
+					break;
 				}
 			}
 
-			if ( null !== $localPath ) {
-				$size = @filesize( $localPath );
-				$code = ( false !== $size && $size > 0 && $size <= self::LOCAL_AUTO_DEFER_MAX_BYTES ) ? @file_get_contents( $localPath ) : false;
-				if ( is_string( $code ) ) {
-					$cleanCode = self::stripJsCommentsAndStrings( $code )['clean'];
-					if ( 1 !== preg_match( self::DEP_CODE_REGEX, $cleanCode ) ) {
+			if ( 'wp-hooks' === $handleLower ) {
+				$flags['h'] = true;
+			} elseif ( 'wp-i18n' === $handleLower ) {
+				$flags['i'] = true;
+			}
+
+			if ( empty( $flags['e'] ) && empty( $flags['h'] ) && empty( $flags['i'] )
+				&& ! $hasWpAfter
+				&& 1 !== preg_match( self::BLOCKED_AUTO_DEFER_REGEX, $token )
+				&& 1 === preg_match( self::AUTO_DEFER_HANDLE_REGEX, $token )
+				&& ! self::handleDependsOnBlockedLib( $handle )
+			) {
+				if ( null !== $resolvedLocal ) {
+					$size = @filesize( $resolvedLocal );
+					$code = ( false !== $size && $size > 0 && $size <= self::LOCAL_AUTO_DEFER_MAX_BYTES ) ? @file_get_contents( $resolvedLocal ) : false;
+					if ( is_string( $code ) ) {
+						$cleanCode = self::stripJsCommentsAndStrings( $code )['clean'];
+						if ( 1 !== preg_match( self::DEP_CODE_REGEX, $cleanCode ) ) {
+							$flags['a'] = true;
+							$flags['z'] = true;
+						}
+					}
+				} else {
+					$checkSrc     = '' !== $origSrc ? $origSrc : $src;
+					$isThirdParty = false;
+					if ( '' !== $checkSrc && ( 0 !== strpos( $checkSrc, '/' ) || 0 === strpos( $checkSrc, '//' ) ) ) {
+						$homeHost  = function_exists( 'home_url' ) && function_exists( 'wp_parse_url' )
+							? strtolower( (string) wp_parse_url( home_url(), PHP_URL_HOST ) )
+							: '';
+						$parsedSrc = function_exists( 'wp_parse_url' )
+							? wp_parse_url( ( 0 === strpos( $checkSrc, '//' ) ? 'https:' . $checkSrc : $checkSrc ) )
+							: parse_url( $checkSrc );
+						$srcHost   = is_array( $parsedSrc ) && isset( $parsedSrc['host'] ) ? strtolower( (string) $parsedSrc['host'] ) : '';
+						if ( '' !== $srcHost && ( '' === $homeHost || $srcHost !== $homeHost ) ) {
+							$isThirdParty = true;
+						}
+					}
+					if ( ! $isThirdParty ) {
 						$flags['a'] = true;
-						$flags['z'] = true;
-					}
-				}
-			} else {
-				$checkSrc     = '' !== $origSrc ? $origSrc : $src;
-				$isThirdParty = false;
-				if ( '' !== $checkSrc && ( 0 !== strpos( $checkSrc, '/' ) || 0 === strpos( $checkSrc, '//' ) ) ) {
-					$homeHost  = function_exists( 'home_url' ) && function_exists( 'wp_parse_url' )
-						? strtolower( (string) wp_parse_url( home_url(), PHP_URL_HOST ) )
-						: '';
-					$parsedSrc = function_exists( 'wp_parse_url' )
-						? wp_parse_url( ( 0 === strpos( $checkSrc, '//' ) ? 'https:' . $checkSrc : $checkSrc ) )
-						: parse_url( $checkSrc );
-					$srcHost   = is_array( $parsedSrc ) && isset( $parsedSrc['host'] ) ? strtolower( (string) $parsedSrc['host'] ) : '';
-					if ( '' !== $srcHost && ( '' === $homeHost || $srcHost !== $homeHost ) ) {
-						$isThirdParty = true;
-					}
-				}
-				if ( ! $isThirdParty ) {
-					$flags['a'] = true;
-					if ( 1 === preg_match( self::VANILLA_KNOWN_HANDLE_REGEX, $handleLower ) ) {
-						$flags['z'] = true;
+						if ( 1 === preg_match( self::VANILLA_KNOWN_HANDLE_REGEX, $handleLower ) ) {
+							$flags['z'] = true;
+						}
 					}
 				}
 			}
+
+			if ( ! empty( $flags['a'] ) || ! empty( $flags['e'] ) ) {
+				if ( 1 === preg_match( self::MENU_HANDLE_REGEX, $token ) ) {
+					$flags['m'] = true;
+				}
+				if ( 1 === preg_match( self::TRP_HANDLE_REGEX, $token ) ) {
+					$flags['t'] = true;
+				}
+				if ( 1 === preg_match( self::MODAL_HANDLE_REGEX, $token ) ) {
+					$flags['u'] = true;
+				}
+			}
+
+			if ( ! empty( $flags ) && $hasWpAfter ) {
+				$flags['f'] = true;
+			}
 		}
 
-		if ( ! empty( $flags['a'] ) || ! empty( $flags['e'] ) ) {
-			if ( 1 === preg_match( self::MENU_HANDLE_REGEX, $token ) ) {
-				$flags['m'] = true;
-			}
-			if ( 1 === preg_match( self::TRP_HANDLE_REGEX, $token ) ) {
-				$flags['t'] = true;
-			}
-			if ( 1 === preg_match( self::MODAL_HANDLE_REGEX, $token ) ) {
-				$flags['u'] = true;
-			}
-		}
+		// Record verified local .js path for JS minification even when the script has no delay flags
+		// (e.g. data-ec-keep="1" scripts whose src is later hashed into extensionless /x/tc/assets/<hash>),
+		// skipping tiny (<512B), oversized (>512KB), and already-minified files up front.
+		$localSize      = ( null !== $resolvedLocal ) ? @filesize( $resolvedLocal ) : false;
+		$canMinifyLocal = $jsMinifyOn
+			&& null !== $resolvedLocal
+			&& false !== $localSize
+			&& $localSize >= self::LOCAL_MINIFY_MIN_BYTES
+			&& $localSize <= self::LOCAL_MINIFY_MAX_BYTES
+			&& ! self::isAlreadyMinifiedFilename( basename( $resolvedLocal ) );
 
-		if ( ! empty( $flags ) && $hasWpAfter ) {
-			$flags['f'] = true;
-		}
-
-		if ( empty( $flags ) ) {
+		if ( empty( $flags ) && ! $canMinifyLocal ) {
 			return $tag;
 		}
 
-		$key    = self::registerHandleToken( $handleLower );
-		$marker = implode( ',', array_keys( $flags ) ) . ( '' !== $key ? ',' . $key : '' );
+		$key = self::registerHandleToken( $handleLower );
+		if ( '' !== $key && $canMinifyLocal ) {
+			self::$taggedLocalPaths[ $key ] = $resolvedLocal;
+		}
+		$parts = array_keys( $flags );
+		if ( '' !== $key ) {
+			$parts[] = $key;
+		}
+		$marker = implode( ',', $parts );
+		if ( '' === $marker ) {
+			return $tag;
+		}
 
 		$stamped = false;
 		return SafeScanner::replaceTagBlocks(
@@ -436,15 +480,17 @@ final class Js {
 	}
 
 	/**
-	 * Parse an internal `data-ec-h` marker attribute value into opaque flags and optional original handle base.
+	 * Parse an internal `data-ec-h` marker attribute value into opaque flags, optional original handle base,
+	 * and optional pre-obfuscation verified local .js path.
 	 *
-	 * @return array{flags:array<string,bool>,orig_base:string}
+	 * @return array{flags:array<string,bool>,orig_base:string,local_path:string}
 	 */
 	private static function parseHandleMarker( string $raw ): array {
-		$flags    = array();
-		$origBase = '';
+		$flags     = array();
+		$origBase  = '';
+		$localPath = '';
 		if ( '' === $raw ) {
-			return array( 'flags' => $flags, 'orig_base' => '' );
+			return array( 'flags' => $flags, 'orig_base' => '', 'local_path' => '' );
 		}
 		foreach ( explode( ',', $raw ) as $part ) {
 			$part = strtolower( trim( $part ) );
@@ -455,16 +501,20 @@ final class Js {
 				if ( isset( self::$taggedHandles[ $part ] ) ) {
 					$origBase = (string) preg_replace( '/-js$/', '', self::$taggedHandles[ $part ] );
 				}
+				if ( isset( self::$taggedLocalPaths[ $part ] ) ) {
+					$localPath = self::$taggedLocalPaths[ $part ];
+				}
 				continue;
 			}
 			$flags[ $part ] = true;
 		}
-		return array( 'flags' => $flags, 'orig_base' => $origBase );
+		return array( 'flags' => $flags, 'orig_base' => $origBase, 'local_path' => $localPath );
 	}
 
 	public static function process( string $html, array $sett ): string {
-		$mode = (string) ( $sett['js_mode'] ?? 'delay' );
-		if ( 'off' === $mode || false === stripos( $html, '<script' ) ) {
+		$mode     = (string) ( $sett['js_mode'] ?? 'delay' );
+		$jsMinify = ! empty( $sett['js_minify'] );
+		if ( ( 'off' === $mode && ! $jsMinify ) || false === stripos( $html, '<script' ) ) {
 			return false !== stripos( $html, 'data-ec-h' ) ? self::stripHandleMarkers( $html ) : $html;
 		}
 
@@ -507,6 +557,7 @@ final class Js {
 			'script',
 			function ( string $openTag, string $body, string $full ) use (
 				$mode,
+				$jsMinify,
 				$delayExcludes,
 				$pairedInlineIds,
 				$pairedSeqs,
@@ -525,6 +576,7 @@ final class Js {
 					$full,
 					$seq,
 					$mode,
+					$jsMinify,
 					$delayExcludes,
 					$pairedInlineIds,
 					$pairedSeqs,
@@ -1765,6 +1817,7 @@ final class Js {
 		string $full,
 		int $seq,
 		string $mode,
+		bool $jsMinify,
 		array $delayExcludes,
 		array $pairedInlineIds,
 		array $pairedSeqs,
@@ -1780,9 +1833,12 @@ final class Js {
 			return $full;
 		}
 
-		// Always strip internal `data-ec-h` handle marker before returning any <script> tag.
-		$hadMarker = isset( $parsed['attrs']['data-ec-h'] );
+		// Always strip internal `data-ec-h` handle marker before returning any <script> tag
+		// (preserve pre-obfuscation local path hint for JS minification before stripping).
+		$hadMarker  = isset( $parsed['attrs']['data-ec-h'] );
+		$hLocalPath = '';
 		if ( $hadMarker ) {
+			$hLocalPath = self::parseHandleMarker( (string) ( $parsed['attrs']['data-ec-h']['value'] ?? '' ) )['local_path'];
 			unset( $parsed['attrs']['data-ec-h'] );
 		}
 		$cleanFull = $hadMarker ? ( SafeScanner::buildOpenTag( $parsed ) . $body . '</script>' ) : $full;
@@ -1804,6 +1860,21 @@ final class Js {
 
 		$src = isset( $parsed['attrs']['src']['value'] ) ? trim( (string) $parsed['attrs']['src']['value'] ) : null;
 		$id  = isset( $parsed['attrs']['id']['value'] ) ? strtolower( trim( (string) $parsed['attrs']['id']['value'] ) ) : '';
+
+		// Local JS minification (runs for kept, deferred, delayed, and js_mode=off scripts alike;
+		// handles standard .js URLs, custom_path_aliases, extensionless paths, and hashed WP Hide paths).
+		if ( $jsMinify && null !== $src && '' !== $src ) {
+			$minUrl = self::maybeMinifyLocalScript( $src, $parsed['attrs'], $type, $hLocalPath );
+			if ( null !== $minUrl && $minUrl !== $src ) {
+				$src                    = $minUrl;
+				$parsed['attrs']['src'] = array( 'name' => 'src', 'value' => $minUrl );
+				$cleanFull              = SafeScanner::buildOpenTag( $parsed ) . $body . '</script>';
+			}
+		}
+
+		if ( 'off' === $mode ) {
+			return $cleanFull;
+		}
 
 		// Never touch EvolutionCache's own runtime, explicitly kept scripts,
 		// or tiny first-paint anti-FOUC / no-transition boot scripts (<=600B).
@@ -1920,6 +1991,108 @@ final class Js {
 
 		$delayed++;
 		return SafeScanner::buildOpenTag( $parsed ) . $body . '</script>';
+	}
+
+	private static function isAlreadyMinifiedFilename( string $filename ): bool {
+		return 1 === preg_match( '/(?:\.|-)min\.m?js$/i', $filename );
+	}
+
+	/**
+	 * Minify a verified local JavaScript file (supporting standard .js URLs, custom_path_aliases,
+	 * extensionless paths, and pre-obfuscation WP handle paths) into an immutable cached asset.
+	 *
+	 * @param string                                        $src             Current HTML script src.
+	 * @param array<string,array{name:string,value:?string}> $attrs           Parsed <script> attributes.
+	 * @param string                                        $type            Normalized MIME type.
+	 * @param string                                        $taggedLocalPath Pre-obfuscation verified path from tagScriptHandle().
+	 * @return string|null Public cached asset URL on success, null to keep original src untouched.
+	 */
+	private static function maybeMinifyLocalScript( string $src, array $attrs, string $type, string $taggedLocalPath = '' ): ?string {
+		if ( ! class_exists( '\\FeatherCache\\CacheStore' ) || ! class_exists( JsMinifier::class ) ) {
+			return null;
+		}
+		// Never break Subresource Integrity or explicit opt-outs or already-cached EvolutionCache assets.
+		if ( isset( $attrs['integrity'] )
+			|| isset( $attrs['data-no-minify'] )
+			|| isset( $attrs['data-ec-no-minify'] )
+			|| false !== stripos( $src, '/cache/feathercache/assets/' )
+		) {
+			return null;
+		}
+
+		$localPath = null;
+		if ( '' !== $taggedLocalPath && is_file( $taggedLocalPath ) && is_readable( $taggedLocalPath ) ) {
+			$localPath = $taggedLocalPath;
+		} else {
+			$resolved = CacheStore::urlToPath( $src, 'js' );
+			if ( null !== $resolved && is_file( $resolved ) && is_readable( $resolved ) ) {
+				$localPath = $resolved;
+			}
+		}
+		if ( null === $localPath ) {
+			return null;
+		}
+
+		if ( array_key_exists( $localPath, self::$minifiedUrlCache ) ) {
+			return self::$minifiedUrlCache[ $localPath ];
+		}
+
+		$base = basename( $localPath );
+		$ext  = strtolower( (string) pathinfo( $base, PATHINFO_EXTENSION ) );
+		if ( ( 'js' !== $ext && 'mjs' !== $ext ) || self::isAlreadyMinifiedFilename( $base ) ) {
+			self::$minifiedUrlCache[ $localPath ] = null;
+			return null;
+		}
+
+		$size  = @filesize( $localPath );
+		$mtime = @filemtime( $localPath );
+		if ( false === $size || false === $mtime || $size < self::LOCAL_MINIFY_MIN_BYTES || $size > self::LOCAL_MINIFY_MAX_BYTES ) {
+			self::$minifiedUrlCache[ $localPath ] = null;
+			return null;
+		}
+
+		$assetFile = 'js-' . substr( hash( 'sha256', $localPath . '|' . (int) $mtime . '|' . (int) $size . '|v1' ), 0, 20 ) . '.js';
+		$assetPath = CacheStore::assetPath( $assetFile );
+		if ( is_file( $assetPath ) ) {
+			$url                                  = CacheStore::putAsset( $assetFile, '' );
+			self::$minifiedUrlCache[ $localPath ] = $url;
+			return $url;
+		}
+
+		$raw = @file_get_contents( $localPath );
+		if ( ! is_string( $raw ) || '' === $raw ) {
+			self::$minifiedUrlCache[ $localPath ] = null;
+			return null;
+		}
+
+		// Protect ES modules with relative imports (moving URL into cache/assets/ would break ./foo.js)
+		// and scripts that inspect document.currentScript.src to load sibling assets.
+		if ( 'module' === $type && 1 === preg_match( '/\b(?:import|export)\b[^;\n]*["\']\.\.?\//', $raw ) ) {
+			self::$minifiedUrlCache[ $localPath ] = null;
+			return null;
+		}
+		if ( false !== strpos( $raw, 'currentScript' ) && 1 === preg_match( '/currentScript\b[^;\n]{0,40}\.src\b/', $raw ) ) {
+			self::$minifiedUrlCache[ $localPath ] = null;
+			return null;
+		}
+
+		// Skip files that are already minified (very high average line length).
+		$lineCount = substr_count( $raw, "\n" ) + 1;
+		if ( ( strlen( $raw ) / max( 1, $lineCount ) ) > 500 ) {
+			self::$minifiedUrlCache[ $localPath ] = null;
+			return null;
+		}
+
+		$minified = JsMinifier::minify( $raw );
+		$saved    = strlen( $raw ) - strlen( $minified );
+		if ( '' === $minified || ( $saved < 256 && ( $saved / max( 1, strlen( $raw ) ) ) < 0.03 ) ) {
+			self::$minifiedUrlCache[ $localPath ] = null;
+			return null;
+		}
+
+		$url                                  = CacheStore::putAsset( $assetFile, $minified );
+		self::$minifiedUrlCache[ $localPath ] = $url;
+		return $url;
 	}
 
 	private static function isConsentDefaultInline( string $body ): bool {

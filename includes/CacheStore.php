@@ -818,21 +818,27 @@ final class CacheStore {
 	 *
 	 * Supports:
 	 *  - evolutioncache_url_to_path filter
-	 *  - custom_path_aliases (e.g. WP Hide rewritten prefixes: "/assets/ => /wp-content/")
+	 *  - custom_path_aliases (prefix or exact-file mappings, incl. WP Hide rewritten
+	 *    prefixes like "/x/tc/ => /wp-content/themes/child/" and extensionless aliases)
+	 *  - Optional $defaultExt fallback (e.g. 'js'/'css') for extensionless obfuscated URLs
 	 *  - Dynamic theme/plugin/content URIs (custom WP_CONTENT_DIR safe)
 	 *  - rawurldecode() for percent-encoded filenames
 	 *  - Strict realpath containment within ABSPATH or WP_CONTENT_DIR
 	 */
-	public static function urlToPath( string $url ): ?string {
+	public static function urlToPath( string $url, string $defaultExt = '' ): ?string {
 		$url = trim( $url );
 		if ( '' === $url ) {
 			return null;
 		}
+		$defaultExt = strtolower( ltrim( trim( $defaultExt ), '.' ) );
+		if ( '' !== $defaultExt && ! isset( self::ALLOWED_LOCAL_READ_EXTS[ $defaultExt ] ) ) {
+			$defaultExt = '';
+		}
 
 		if ( function_exists( 'apply_filters' ) ) {
-			$filtered = apply_filters( 'evolutioncache_url_to_path', null, $url );
+			$filtered = apply_filters( 'evolutioncache_url_to_path', null, $url, $defaultExt );
 			if ( is_string( $filtered ) && '' !== $filtered ) {
-				return self::verifyContainedFile( $filtered );
+				return self::verifyContainedFileWithExt( $filtered, $defaultExt );
 			}
 		}
 
@@ -861,7 +867,8 @@ final class CacheStore {
 			$path = '/' . $path;
 		}
 
-		// 1. User-configured path aliases (e.g. WP Hide: "/assets/ => /wp-content/").
+		// 1. User-configured path aliases (prefix OR exact-file, e.g. "/x/tc/ => /wp-content/themes/child/"
+		// or "/x/tc/assets/mpp51p => /wp-content/themes/child/assets/inquiry-modal-lazy.js").
 		$sett    = Options::all();
 		$aliases = Options::parseLines( (string) ( $sett['custom_path_aliases'] ?? '' ) );
 		foreach ( $aliases as $line ) {
@@ -876,13 +883,28 @@ final class CacheStore {
 			}
 			if ( 0 === strpos( $path, $from ) ) {
 				$rest = substr( $path, strlen( $from ) );
-				if ( 0 === strpos( $to, '/' ) && is_dir( $to ) ) {
-					$hit = self::verifyContainedFile( rtrim( $to, '/\\' ) . '/' . ltrim( $rest, '/' ) );
+				// If alias maps directly to a specific file with an allowlisted extension,
+				// match exact path or cache-busting timestamp suffix (e.g. mpp51p_1798209481).
+				$toExt    = strtolower( (string) pathinfo( $to, PATHINFO_EXTENSION ) );
+				$isFileTo = '' !== $toExt && isset( self::ALLOWED_LOCAL_READ_EXTS[ $toExt ] );
+				if ( $isFileTo ) {
+					if ( '' !== $rest && 1 !== preg_match( '/^_[0-9]{6,12}$/', $rest ) ) {
+						continue;
+					}
+					$rest = '';
+				} elseif ( '/' !== substr( $from, -1 ) && '' !== $rest && '/' !== $rest[0] ) {
+					continue;
+				}
+				$trimmedRest = ltrim( $rest, '/' );
+				if ( 0 === strpos( $to, '/' ) && ( is_dir( $to ) || is_file( $to ) ) ) {
+					$cand = '' === $trimmedRest ? rtrim( $to, '/\\' ) : ( rtrim( $to, '/\\' ) . '/' . $trimmedRest );
+					$hit  = self::verifyContainedFileWithExt( $cand, $defaultExt );
 					if ( null !== $hit ) {
 						return $hit;
 					}
 				} else {
-					$path = '/' . ltrim( rtrim( $to, '/' ) . '/' . ltrim( $rest, '/' ), '/' );
+					$joined = '' === $trimmedRest ? rtrim( $to, '/' ) : ( rtrim( $to, '/' ) . '/' . $trimmedRest );
+					$path   = '/' . ltrim( $joined, '/' );
 				}
 				break;
 			}
@@ -923,7 +945,7 @@ final class CacheStore {
 			}
 			if ( 0 === strpos( $path, $prefix . '/' ) ) {
 				$rel = substr( $path, strlen( $prefix ) );
-				$hit = self::verifyContainedFile( rtrim( (string) $dir, '/\\' ) . $rel );
+				$hit = self::verifyContainedFileWithExt( rtrim( (string) $dir, '/\\' ) . $rel, $defaultExt );
 				if ( null !== $hit ) {
 					return $hit;
 				}
@@ -937,18 +959,43 @@ final class CacheStore {
 		$relPath  = KeyNormalizer::stripHomeBase( $path, $homeBase );
 		$wpinc    = defined( 'WPINC' ) ? WPINC : 'wp-includes';
 		if ( 0 === strpos( $relPath, '/wp-includes/' ) ) {
-			$hit = self::verifyContainedFile( rtrim( ABSPATH, '/\\' ) . '/' . $wpinc . substr( $relPath, 12 ) );
+			$hit = self::verifyContainedFileWithExt( rtrim( ABSPATH, '/\\' ) . '/' . $wpinc . substr( $relPath, 12 ), $defaultExt );
 			if ( null !== $hit ) {
 				return $hit;
 			}
 		}
 
-		$hit = self::verifyContainedFile( rtrim( ABSPATH, '/\\' ) . $relPath );
+		$hit = self::verifyContainedFileWithExt( rtrim( ABSPATH, '/\\' ) . $relPath, $defaultExt );
 		if ( null !== $hit ) {
 			return $hit;
 		}
 		if ( $relPath !== $path ) {
-			return self::verifyContainedFile( rtrim( ABSPATH, '/\\' ) . $path );
+			return self::verifyContainedFileWithExt( rtrim( ABSPATH, '/\\' ) . $path, $defaultExt );
+		}
+		return null;
+	}
+
+	/**
+	 * Verify candidate file with optional extensionless fallback (e.g. `/x/tc/assets/app`
+	 * or `/x/tc/assets/app_1798209481` -> `app.js`) while strictly enforcing
+	 * verifyContainedFile() realpath containment and ALLOWED_LOCAL_READ_EXTS.
+	 */
+	private static function verifyContainedFileWithExt( string $candidate, string $defaultExt = '' ): ?string {
+		$hit = self::verifyContainedFile( $candidate );
+		if ( null !== $hit || '' === $defaultExt || ! isset( self::ALLOWED_LOCAL_READ_EXTS[ $defaultExt ] ) ) {
+			return $hit;
+		}
+		$base = basename( $candidate );
+		if ( '' === $base || '.' === $base[0] || false !== strpos( $base, '.' ) ) {
+			return null;
+		}
+		$hit = self::verifyContainedFile( $candidate . '.' . $defaultExt );
+		if ( null !== $hit ) {
+			return $hit;
+		}
+		if ( 1 === preg_match( '/^(.+)_[0-9]{6,12}$/', $base, $m ) ) {
+			$dir = dirname( $candidate );
+			return self::verifyContainedFile( rtrim( $dir, '/\\' ) . '/' . $m[1] . '.' . $defaultExt );
 		}
 		return null;
 	}

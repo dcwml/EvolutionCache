@@ -50,6 +50,7 @@ require_once FEATHERCACHE_DIR . 'includes/Html/HeadInjector.php';
 require_once FEATHERCACHE_DIR . 'includes/Opt/CssMinifier.php';
 require_once FEATHERCACHE_DIR . 'includes/Opt/CssSplitter.php';
 require_once FEATHERCACHE_DIR . 'includes/Opt/Css.php';
+require_once FEATHERCACHE_DIR . 'includes/Opt/JsMinifier.php';
 require_once FEATHERCACHE_DIR . 'includes/Opt/Js.php';
 require_once FEATHERCACHE_DIR . 'includes/Opt/ImageQueue.php';
 require_once FEATHERCACHE_DIR . 'includes/Opt/Images.php';
@@ -164,7 +165,7 @@ file_put_contents(
 /* ================================================================== */
 
 $defs = \FeatherCache\Options::defaults();
-check( 'options: version is 2.4.3', '2.4.3' === FEATHERCACHE_VERSION );
+check( 'options: version is 2.4.4', '2.4.4' === FEATHERCACHE_VERSION );
 check( 'options: default cache_ttl is 86400 (24h)', 86400 === (int) $defs['cache_ttl'] );
 check( 'options: default js_delay_timeout is 12000', 12000 === (int) $defs['js_delay_timeout'] );
 check( 'options: default cache_swr is 86400', 86400 === (int) $defs['cache_swr'] );
@@ -5672,6 +5673,124 @@ if ( null !== $gcSavedLastFlush ) {
 	$GLOBALS['__options']['feathercache_last_flush'] = $gcSavedLastFlush;
 } else {
 	unset( $GLOBALS['__options']['feathercache_last_flush'] );
+}
+
+/* ================================================================== */
+/* 29. v2.4.4 Safe Lexical JS Minification & Extensionless/Obfuscated Paths */
+/* ================================================================== */
+
+// 29.1 JsMinifier lexical safety: preserves strings, template literals, regexes, ASI, + +, - -, and return /re/.
+$jsMinSample = "/* Multi-line\n   license & explanation comment */\n"
+	. "// Single-line comment with https://example.test/path\n"
+	. "function demo(a, b) {\n"
+	. "    var url = 'https://evergocasa.com/x/tc/assets/mpp51p'; // keep URL verbatim\n"
+	. "    var tpl = `hello // not a comment\n    value = \${ a + ++b }`;\n"
+	. "    var re = /[a/b]+\\/test/gi;\n"
+	. "    var c = a - --b;\n"
+	. "    return\n"
+	. "    foo();\n"
+	. "}\n"
+	. "function matchRe() {\n"
+	. "    return /foo\\/bar/i;\n"
+	. "}\n";
+$jsMinOut = \FeatherCache\Opt\JsMinifier::minify( $jsMinSample );
+check(
+	'v2.4.4/js-minifier: strips comments/indent while preserving URLs, templates, regexes, + ++, - --, return /re/, and ASI newlines',
+	false === strpos( $jsMinOut, 'license & explanation' )
+	&& false === strpos( $jsMinOut, 'keep URL verbatim' )
+	&& false !== strpos( $jsMinOut, "'https://evergocasa.com/x/tc/assets/mpp51p'" )
+	&& false !== strpos( $jsMinOut, "`hello // not a comment\n    value = \${a + ++b}`" )
+	&& false !== strpos( $jsMinOut, '/[a/b]+\/test/gi' )
+	&& false !== strpos( $jsMinOut, 'a - --b' )
+	&& false !== strpos( $jsMinOut, "return\nfoo()" )
+	&& false !== strpos( $jsMinOut, 'return /foo\/bar/i' )
+	&& strlen( $jsMinOut ) < strlen( $jsMinSample )
+);
+
+// 29.2 CacheStore::urlToPath($url, 'js') resolves custom_path_aliases for extensionless, timestamped, and exact-file hash paths while blocking .php/.env.
+$v244SavedSett = $GLOBALS['__options']['feathercache_settings'] ?? null;
+$v244ThemeDir  = WP_CONTENT_DIR . '/themes/xstore/assets';
+@mkdir( $v244ThemeDir, 0755, true );
+$v244ModalJs = $v244ThemeDir . '/inquiry-modal-lazy.js';
+$v244BagJs   = $v244ThemeDir . '/evg-quote-bag.js';
+$v244Pad     = str_repeat( "    // verbose comment padding for realistic unminified bundle size\n", 18 );
+$v244ModalSrc = "/* Evergo Inquiry Modal */\n(function(){\n" . $v244Pad . "    var modalUrl = 'https://evergocasa.com/contact/';\n    window.evgOpenModal = function(x){ return x + ++window._m; };\n})();\n";
+$v244BagSrc   = "/* Evergo Quote Bag */\n(function(){\n" . $v244Pad . "    var items = [];\n    window.evgQuoteBag = function(i){ items.push(i); return items.length; };\n})();\n";
+file_put_contents( $v244ModalJs, $v244ModalSrc );
+file_put_contents( $v244BagJs, $v244BagSrc );
+
+$GLOBALS['__options']['feathercache_settings'] = array_merge(
+	\FeatherCache\Options::defaults(),
+	array(
+		'js_minify'           => 1,
+		'custom_path_aliases' => "/x/tc/assets/mpp51p => /wp-content/themes/xstore/assets/inquiry-modal-lazy.js\n/x/tc/ => /wp-content/themes/xstore/",
+	)
+);
+$v244ResExact  = \FeatherCache\CacheStore::urlToPath( 'https://example.test/x/tc/assets/mpp51p_1798209481', 'js' );
+$v244ResExtles = \FeatherCache\CacheStore::urlToPath( 'https://example.test/x/tc/assets/evg-quote-bag_1798520357', 'js' );
+$v244ResNoExt  = \FeatherCache\CacheStore::urlToPath( 'https://example.test/x/tc/assets/evg-quote-bag', 'js' );
+$v244PhpGuard  = \FeatherCache\CacheStore::urlToPath( 'https://example.test/x/tc/assets/secret', 'php' );
+check(
+	'v2.4.4/urlToPath: resolves exact-file hash alias, timestamped extensionless path, and bare extensionless path with custom_path_aliases while blocking .php',
+	realpath( $v244ModalJs ) === $v244ResExact
+	&& realpath( $v244BagJs ) === $v244ResExtles
+	&& realpath( $v244BagJs ) === $v244ResNoExt
+	&& null === $v244PhpGuard
+);
+
+// 29.3 End-to-end Opt\Js::tagScriptHandle() -> hashed obfuscated /x/tc/assets/19v3wk5_1798520357 -> minified asset URL (even with data-ec-keep="1" and NO alias!).
+$GLOBALS['__options']['feathercache_settings'] = array_merge( \FeatherCache\Options::defaults(), array( 'js_minify' => 1, 'custom_path_aliases' => '' ) );
+$v244PreTag = '<script defer data-ec-keep="1" id="evg-quote-bag-js" src="https://example.test/wp-content/themes/xstore/assets/evg-quote-bag.js"></script>';
+$v244Tagged = \FeatherCache\Opt\Js::tagScriptHandle( $v244PreTag, 'evg-quote-bag', 'https://example.test/wp-content/themes/xstore/assets/evg-quote-bag.js' );
+// Simulate theme OB hashing the URL to extensionless /x/tc/assets/19v3wk5_1798520357 AFTER tagScriptHandle().
+$v244ObfTag  = str_replace( 'https://example.test/wp-content/themes/xstore/assets/evg-quote-bag.js', 'https://example.test/x/tc/assets/19v3wk5_1798520357', $v244Tagged );
+$v244HtmlOut = \FeatherCache\Opt\Js::process( '<html><body>' . $v244ObfTag . '</body></html>', $GLOBALS['__options']['feathercache_settings'] );
+preg_match( '/src="([^"]+assets\/(js-[a-f0-9]{20}\.js))"/', $v244HtmlOut, $v244M );
+$v244MinDisk = ! empty( $v244M[2] ) ? \FeatherCache\CacheStore::assetPath( $v244M[2] ) : '';
+$v244MinCode = ( '' !== $v244MinDisk && is_file( $v244MinDisk ) ) ? (string) file_get_contents( $v244MinDisk ) : '';
+check(
+	'v2.4.4/obfuscated-minify: tagScriptHandle() + Opt\Js::process() minifies hashed extensionless /x/tc/assets/19v3wk5_1798520357 even with data-ec-keep and zero aliases',
+	false === strpos( $v244HtmlOut, 'data-ec-h' )
+	&& ! empty( $v244M[1] )
+	&& '' !== $v244MinCode
+	&& strlen( $v244MinCode ) < strlen( $v244BagSrc )
+	&& false !== strpos( $v244MinCode, 'window.evgQuoteBag' )
+	&& false === strpos( $v244MinCode, 'verbose comment padding' )
+);
+
+// 29.4 Direct custom_path_aliases extensionless HTML script minification + safety skips (SRI integrity, currentScript.src, js_minify=0).
+$v244CurSrcJs = $v244ThemeDir . '/self-path.js';
+file_put_contents( $v244CurSrcJs, "/* self path */\n" . $v244Pad . "var base = document.currentScript.src;\n" );
+$GLOBALS['__options']['feathercache_settings'] = array_merge(
+	\FeatherCache\Options::defaults(),
+	array(
+		'js_minify'           => 1,
+		'custom_path_aliases' => "/x/tc/assets/mpp51p => /wp-content/themes/xstore/assets/inquiry-modal-lazy.js\n/x/tc/ => /wp-content/themes/xstore/",
+	)
+);
+$v244MixHtml = '<html><body>'
+	. '<script defer data-ec-keep="1" id="evg-inquiry-modal-lazy-js" src="https://example.test/x/tc/assets/mpp51p_1798209481"></script>'
+	. '<script defer data-ec-keep="1" integrity="sha384-abc" src="https://example.test/x/tc/assets/evg-quote-bag"></script>'
+	. '<script defer data-ec-keep="1" src="https://example.test/x/tc/assets/self-path"></script>'
+	. '</body></html>';
+$v244MixOut = \FeatherCache\Opt\Js::process( $v244MixHtml, $GLOBALS['__options']['feathercache_settings'] );
+$v244OffOut = \FeatherCache\Opt\Js::process( $v244MixHtml, array_merge( $GLOBALS['__options']['feathercache_settings'], array( 'js_minify' => 0, 'js_mode' => 'off' ) ) );
+check(
+	'v2.4.4/alias-and-guards: custom_path_aliases minifies mpp51p_1798209481 while skipping integrity SRI, currentScript.src, and js_minify=0',
+	false === strpos( $v244MixOut, 'mpp51p_1798209481' )
+	&& false !== strpos( $v244MixOut, '/assets/js-' )
+	&& false !== strpos( $v244MixOut, 'integrity="sha384-abc" src="https://example.test/x/tc/assets/evg-quote-bag"' )
+	&& false !== strpos( $v244MixOut, 'src="https://example.test/x/tc/assets/self-path"' )
+	&& false !== strpos( $v244OffOut, 'mpp51p_1798209481' )
+);
+
+// Cleanup Section 29 fixtures & restore settings.
+@unlink( $v244ModalJs );
+@unlink( $v244BagJs );
+@unlink( $v244CurSrcJs );
+@rmdir( $v244ThemeDir );
+if ( null !== $v244SavedSett ) {
+	$GLOBALS['__options']['feathercache_settings'] = $v244SavedSett;
 }
 
 // Clean up all M1 test globals before end-of-suite serve-test.php seed.
